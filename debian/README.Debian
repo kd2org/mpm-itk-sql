@@ -1,0 +1,8 @@
+mpm-itk for Debian
+------------------
+
+Note that mpm-itk has gone from being a true MPM to just being a module
+that hooks into prefork. You can safely remove the old apache2-mpm-itk
+package if you still have it installed.
+
+ -- Steinar H. Gunderson <sesse@debian.org>  Thu, 07 Nov 2013 20:16:19 +0100
