@@ -1,3 +1,12 @@
+mpm-itk (2.4.7-02-1) unstable; urgency=medium
+
+  * New upstream release.
+    - In the seccomp.c filter, allow -1 as value in certain system calls,
+      as it means not to change the given value. Heavily based on patch
+      from Jason Rhineland. (Closes: #738131)
+
+ -- Steinar H. Gunderson <sesse@debian.org>  Sat, 01 Mar 2014 14:14:02 +0100
+
 mpm-itk (2.4.6-01-1) unstable; urgency=low
 
   * Move back to being a separate package, now that mpm-itk can be built as a

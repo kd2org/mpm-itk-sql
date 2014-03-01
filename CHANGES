@@ -1,11 +1,21 @@
-mpm-itk 2.4.6-01, released 2013-07-22:
+mpm-itk 2.4.7-02, released 2014-03-01:
 
+  - In the seccomp.c filter, allow -1 as value in certain system calls,
+    as it means not to change the given value. Heavily based on patch
+    from Jason Rhineland.
+  - Update copyright to 2014.
+  - Fix the minimum required version number in the README.
+
+
+mpm-itk 2.4.7-01, released 2013-11-26:
+
+  - Note: This is almost identical to the previously released 2.4.6-01,
+    which was later retracted since Apache 2.4.6 did not contain the
+    required hook in question.
   - Changed the htaccess hook to the form that was eventually included
-    in the Apache 2.4.6 release. This makes 2.4.6-01 the first version of
+    in the Apache 2.4.7 release. This makes 2.4.7-01 the first version of
     mpm-itk that can compile against an entirely unpatched Apache from
-    upstream, as Apache 2.4.6 includes all required patches for mpm-itk.
-    (Actually, Apache 2.4.5 is sufficient, but due to a bug, that release
-    was never tagged as generally available.)
+    upstream, as Apache 2.4.7 includes all required patches for mpm-itk.
   - Deleted the now obsolete patches/ directory.
   - Updated copyright to 2013.
 
