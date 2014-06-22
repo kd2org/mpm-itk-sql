@@ -11,7 +11,7 @@ Section: libs
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Replaces: apache2 (<< 2.4.6-4~)
-Breaks: apache2 (<< 2.4.6-4~)
+Breaks: apache2 (<< 2.4.9-2~)
 Description: multiuser module for Apache
  The mpm-itk module, although not technically a Multi-Processing Module (MPM)
  (although it used to be) enhances the classical "prefork" module (that is,

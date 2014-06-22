@@ -1,3 +1,12 @@
+mpm-itk (2.4.7-02-1.1) unstable; urgency=medium
+
+  * Non-maintainer upload with permission of maintainer.
+  * Switch mpm to prefork on initial installation.
+    Together with the fixes from apache2 2.4.9-2, this makes
+    libapache2-mpm-itk installable again. (Closes: #734865)
+
+ -- Stefan Fritsch <sf@debian.org>  Sun, 22 Jun 2014 21:16:09 +0200
+
 mpm-itk (2.4.7-02-1) unstable; urgency=medium
 
   * New upstream release.
