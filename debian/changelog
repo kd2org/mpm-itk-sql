@@ -1,3 +1,9 @@
+mpm-itk (2.4.7-04-1) unstable; urgency=medium
+
+  * New upstream release.
+
+ -- Steinar H. Gunderson <sesse@debian.org>  Sun, 14 Feb 2016 21:23:59 -0800
+
 mpm-itk (2.4.7-03-1) unstable; urgency=high
 
   * New upstream release.

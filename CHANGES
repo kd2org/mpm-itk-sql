@@ -1,3 +1,13 @@
+mpm-itk 2.4.7-04, released 2016-02-14:
+
+  - Fix a compilation error on RHEL6; patch from Hans Kristian Rosbach.
+  - Add a new flag EnableCapabilities (default on), which can be disabled
+    to revert to the behavior in place before 2.4.2-02, which causes problems
+    when the filesystem in use does not respect capabilities (in particular
+    NFS).
+  - Update copyright to 2016.
+
+
 mpm-itk 2.4.7-03, released 2015-09-09:
 
   - Fix an issue where connections would be attempted closed in the parent
