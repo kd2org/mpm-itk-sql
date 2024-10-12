@@ -13,14 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  * 
- * Portions copyright 2005-2014 Steinar H. Gunderson <sgunderson@bigfoot.com>.
+ * Portions copyright 2005-2015 Steinar H. Gunderson <sgunderson@bigfoot.com>.
  * Licensed under the same terms as the rest of Apache.
  *
  * Portions copyright 2008 Knut Auvor Grythe <knut@auvor.no>.
  * Licensed under the same terms as the rest of Apache.
  */
 
-#define MPMITK_VERSION "2.4.7-02"
+#define MPMITK_VERSION "2.4.7-03"
 
 #include "config.h"
 
@@ -209,6 +209,7 @@ int itk_fork_process(conn_rec *c)
         have_forked = 1;
         ap_close_listeners();
         ap_run_process_connection(c);
+        ap_lingering_close(c);
 	exit(0);
     default: /* parent; just wait for child to be done */
 	do {
@@ -225,6 +226,17 @@ int itk_fork_process(conn_rec *c)
 	    }
 	    exit(1);
 	}
+
+        /*
+	 * It is important that ap_lingering_close() is called in the child
+	 * and not here, since some modules (like mod_ssl) needs to know the state
+	 * from earlier in the connection to be able to finish correctly.
+	 * However, we close the socket itself here so that we don't keep a
+	 * reference to it around, and then set the socket pointer to NULL so
+	 * that when prefork tries to close it, it goes into early exit.
+	 */
+	apr_socket_close(ap_get_conn_socket(c));
+	ap_set_core_module_config(c->conn_config, NULL);
 
         /* make sure the MPM does not process this connection */
 	return OK;
@@ -335,7 +347,7 @@ static int itk_post_perdir_config(request_rec *r)
       if (!(ent = getgrnam(wanted_groupname))) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL, \
             "AssignGroupIDExpr returned '%s', which is not a valid group name",
-            wanted_username);
+            wanted_groupname);
         return HTTP_INTERNAL_SERVER_ERROR;
       }
 
