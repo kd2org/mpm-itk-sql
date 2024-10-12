@@ -1,20 +1,22 @@
 Source: mpm-itk
-Priority: optional
 Maintainer: Package Salvaging Team <team+salvage@tracker.debian.org>
-Uploaders:Steinar H. Gunderson <sesse@debian.org>
-Build-Depends: debhelper-compat (= 13), dh-apache2, apache2-dev, libcap-dev [linux-any]
-Standards-Version: 4.7.0
+Uploaders: Steinar H. Gunderson <sesse@debian.org>
 Section: web
-Vcs-Git: https://salsa.debian.org/salvage-team/mpm-itk.git
+Priority: optional
+Build-Depends: debhelper-compat (= 13),
+               dh-apache2,
+               apache2-dev,
+               libcap-dev [linux-any]
+Standards-Version: 4.7.0
 Vcs-Browser: https://salsa.debian.org/salvage-team/mpm-itk
+Vcs-Git: https://salsa.debian.org/salvage-team/mpm-itk.git
 Homepage: http://mpm-itk.sesse.net/
 
 Package: libapache2-mpm-itk
-Section: libs
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}
-Replaces: apache2 (<< 2.4.6-4~)
-Breaks: apache2 (<< 2.4.9-2~)
+Section: libs
+Depends: ${shlibs:Depends},
+         ${misc:Depends}
 Description: multiuser module for Apache
  The mpm-itk module, although not technically a Multi-Processing Module (MPM)
  (although it used to be) enhances the classical "prefork" module (that is,
