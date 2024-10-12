@@ -13,14 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  * 
- * Portions copyright 2005-2015 Steinar H. Gunderson <sgunderson@bigfoot.com>.
+ * Portions copyright 2005-2016 Steinar H. Gunderson <sgunderson@bigfoot.com>.
  * Licensed under the same terms as the rest of Apache.
  *
  * Portions copyright 2008 Knut Auvor Grythe <knut@auvor.no>.
  * Licensed under the same terms as the rest of Apache.
  */
 
-#define MPMITK_VERSION "2.4.7-03"
+#define MPMITK_VERSION "2.4.7-04"
 
 #include "config.h"
 
@@ -75,13 +75,14 @@
 #include <sys/processor.h> /* for bindprocessor() */
 #endif
 
-#if HAVE_LIBCAP
-#include <sys/capability.h>
-#include <sys/prctl.h>
-#endif
-
 #include <signal.h>
 #include <sys/times.h>
+
+#if HAVE_LIBCAP
+#include <sys/prctl.h>
+#include <sys/capability.h>
+#endif
+
 
 /* config globals */
 
@@ -89,6 +90,10 @@ static uid_t ap_itk_min_uid=1;
 static uid_t ap_itk_max_uid=UINT_MAX;
 static gid_t ap_itk_min_gid=1;
 static gid_t ap_itk_max_gid=UINT_MAX;
+
+#if HAVE_LIBCAP
+static int ap_itk_enable_caps=1;
+#endif
 
 module AP_MODULE_DECLARE_DATA mpm_itk_module;
 
@@ -111,31 +116,34 @@ typedef struct
 
 AP_DECLARE_DATA int ap_has_irreversibly_setuid = 0;
 
-#if !HAVE_LIBCAP
+/* Only in use if not enabling capabilities. */
 AP_DECLARE_DATA uid_t saved_unixd_uid = -1;
 AP_DECLARE_DATA gid_t saved_unixd_gid = -1;
-#endif
 
 static int itk_pre_drop_privileges(apr_pool_t *pool, server_rec *s)
 {
 #if HAVE_LIBCAP
-    /* mod_unixd will drop down to a normal user. This means that even if an
-     * attacker manage to execute code before setuid(), he/she cannot write to
-     * files owned by uid 0, such as /etc/crontab. We'll need to keep our extra
-     * privileges, though, since we need them for the actual query processing
-     * later, so specify that we'll keep them across the setuid that is soon to
-     * come.
-     *
-     * Note that since we still have CAP_SETUID, an attacker can setuid(0)
-     * and get around this. Thus, we disallow setuid(0) if the platform
-     * allows it.
-     */
-    restrict_setuid_range(ap_itk_min_uid, ap_itk_max_uid, ap_itk_min_gid, ap_itk_max_gid);
-    if (prctl(PR_SET_KEEPCAPS, 1)) {
-        ap_log_error(APLOG_MARK, APLOG_EMERG, errno, NULL, "prctl(PR_SET_KEEPCAPS, 1) failed");
-        exit(APEXIT_CHILDFATAL);
+    if (ap_itk_enable_caps) {
+        /* mod_unixd will drop down to a normal user. This means that even if an
+         * attacker manage to execute code before setuid(), he/she cannot write to
+         * files owned by uid 0, such as /etc/crontab. We'll need to keep our extra
+         * privileges, though, since we need them for the actual query processing
+         * later, so specify that we'll keep them across the setuid that is soon to
+         * come.
+         *
+         * Note that since we still have CAP_SETUID, an attacker can setuid(0)
+         * and get around this. Thus, we disallow setuid(0) if the platform
+         * allows it.
+         */
+        restrict_setuid_range(ap_itk_min_uid, ap_itk_max_uid, ap_itk_min_gid, ap_itk_max_gid);
+        if (prctl(PR_SET_KEEPCAPS, 1)) {
+            ap_log_error(APLOG_MARK, APLOG_EMERG, errno, NULL, "prctl(PR_SET_KEEPCAPS, 1) failed");
+            exit(APEXIT_CHILDFATAL);
+        }
+        return OK;
     }
-#else
+#endif
+    restrict_setuid_range(ap_itk_min_uid, ap_itk_max_uid, ap_itk_min_gid, ap_itk_max_gid);
     /* Fiddle with mod_unixd's structures so that it doesn't drop uid 0;
      * we need that, since we don't have capabilities.
      */
@@ -143,45 +151,46 @@ static int itk_pre_drop_privileges(apr_pool_t *pool, server_rec *s)
     saved_unixd_gid = ap_unixd_config.group_id;
     ap_unixd_config.user_id = 0;
     ap_unixd_config.group_id = 0;
-#endif
     return OK;
 }
 
 static int itk_post_drop_privileges(apr_pool_t *pool, server_rec *s)
 {
 #if HAVE_LIBCAP
-    cap_t caps;
-    cap_value_t suidcaps[] = {
-        CAP_SETUID,
-        CAP_SETGID,
-        CAP_DAC_READ_SEARCH,
-        CAP_SYS_NICE,
-    };
+    if (ap_itk_enable_caps) {
+        cap_t caps;
+        cap_value_t suidcaps[] = {
+            CAP_SETUID,
+            CAP_SETGID,
+            CAP_DAC_READ_SEARCH,
+            CAP_SYS_NICE,
+        };
 
-    /* We don't need to keep capabilities across setuid anymore, so stop that. */
-    if (prctl(PR_SET_KEEPCAPS, 0)) {
-        ap_log_error(APLOG_MARK, APLOG_EMERG, errno, NULL, "prctl(PR_SET_KEEPCAPS, 0) failed");
-        exit(APEXIT_CHILDFATAL);
+        /* We don't need to keep capabilities across setuid anymore, so stop that. */
+        if (prctl(PR_SET_KEEPCAPS, 0)) {
+            ap_log_error(APLOG_MARK, APLOG_EMERG, errno, NULL, "prctl(PR_SET_KEEPCAPS, 0) failed");
+            exit(APEXIT_CHILDFATAL);
+        }
+
+        /* Now drop as many privileges as we can. We'll still
+         * access files with uid=0, and we can setuid() to anything, but
+         * at least there's tons of other evilness (like loading kernel
+         * modules) we can't do directly. (The setuid() capability will
+         * go away automatically when we setuid() or exec() -- the former
+         * is likely to come first.)
+         */
+        caps = cap_init();
+        cap_clear(caps);
+        cap_set_flag(caps, CAP_PERMITTED, sizeof(suidcaps)/sizeof(cap_value_t), suidcaps, CAP_SET);
+        cap_set_flag(caps, CAP_EFFECTIVE, sizeof(suidcaps)/sizeof(cap_value_t), suidcaps, CAP_SET);
+        cap_set_proc(caps);
+        cap_free(caps);
+        return OK;
     }
-
-    /* Now drop as many privileges as we can. We'll still
-     * access files with uid=0, and we can setuid() to anything, but
-     * at least there's tons of other evilness (like loading kernel
-     * modules) we can't do directly. (The setuid() capability will
-     * go away automatically when we setuid() or exec() -- the former
-     * is likely to come first.)
-     */
-    caps = cap_init();
-    cap_clear(caps);
-    cap_set_flag(caps, CAP_PERMITTED, sizeof(suidcaps)/sizeof(cap_value_t), suidcaps, CAP_SET);
-    cap_set_flag(caps, CAP_EFFECTIVE, sizeof(suidcaps)/sizeof(cap_value_t), suidcaps, CAP_SET);
-    cap_set_proc(caps);
-    cap_free(caps);
-#else
+#endif
     // Restore the configured unixd uid/gid.
     ap_unixd_config.user_id = saved_unixd_uid;
     ap_unixd_config.group_id = saved_unixd_gid;
-#endif
     return OK;
 }
 
@@ -377,15 +386,17 @@ static int itk_post_perdir_config(request_rec *r)
             err = 1;
         } else {
 #if HAVE_LIBCAP
-            /* Drop our remaining privileges. Normally setuid() would do this
-             * for us, but since we were previously not uid 0 (just a normal
-             * user with CAP_SETUID), we need to do it ourselves.
-             */
-            cap_t caps;
-            caps = cap_init();
-            cap_clear(caps);
-            cap_set_proc(caps);
-            cap_free(caps);
+            if (ap_itk_enable_caps) {
+                /* Drop our remaining privileges. Normally setuid() would do this
+                 * for us, but since we were previously not uid 0 (just a normal
+                 * user with CAP_SETUID), we need to do it ourselves.
+                 */
+                cap_t caps;
+                caps = cap_init();
+                cap_clear(caps);
+                cap_set_proc(caps);
+                cap_free(caps);
+            }
 #endif
             ap_has_irreversibly_setuid = 1;
         }
@@ -531,6 +542,20 @@ static const char *limit_gid_range(cmd_parms *cmd, void *dummy, const char *min_
     return NULL;
 }
 
+
+#if HAVE_LIBCAP
+static const char *enable_caps(cmd_parms *cmd, void *dummy, int arg)
+{
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+    ap_itk_enable_caps = arg;
+    return NULL;
+}
+#endif
+
+ 
 static const char *assign_user_id_expr (cmd_parms *cmd, void *ptr, const char *user_name_expr)
 {
     itk_per_dir_conf *dconf = (itk_per_dir_conf *) ptr;
@@ -621,6 +646,13 @@ AP_INIT_TAKE2("LimitGIDRange", limit_gid_range, NULL, RSRC_CONF,
               "If seccomp v2 is available (Linux 3.5.0+), limit the process's possible "
               "primary gid to the given range (inclusive endpoints). "
               "Note that this does not restrict supplemental gids!"),
+#if HAVE_LIBCAP
+AP_INIT_FLAG("EnableCapabilities", enable_caps, NULL, RSRC_CONF,
+             "Drop most root capabilities in the parent process, and instead run as "
+             "the user given by the User/Group directives with some extra capabilities "
+             "(in particular setuid). Somewhat more secure, but can cause problems "
+             "when serving from NFS."),
+#endif
 AP_INIT_TAKE1("MaxClientsVHost", set_max_clients_vhost, NULL, RSRC_CONF,
               "Maximum number of children alive at the same time for this virtual host."),
 AP_INIT_TAKE1("NiceValue", set_nice_value, NULL, RSRC_CONF|ACCESS_CONF,
