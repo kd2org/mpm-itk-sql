@@ -11,6 +11,7 @@ Standards-Version: 4.7.0
 Vcs-Browser: https://salsa.debian.org/salvage-team/mpm-itk
 Vcs-Git: https://salsa.debian.org/salvage-team/mpm-itk.git
 Homepage: http://mpm-itk.sesse.net/
+Rules-Requires-Root: no
 
 Package: libapache2-mpm-itk
 Architecture: any
