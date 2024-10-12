@@ -12,6 +12,7 @@ mpm-itk (2.4.7-04-2) UNRELEASED; urgency=medium
   * Remove trailing whitespace in debian/rules (routine-update)
   * Rules-Requires-Root: no (routine-update)
   * Short dh
+  * d/copyright: DEP5
 
   [ Florent Bervas ]
   * Make installation working even when apache2 is not running
