@@ -95,7 +95,7 @@ static void add_bpf_jump(struct sock_filter *filter, int *pos, __u16 code, __u32
     ++*pos;
 }
 
-static int limit_syscall_range(int syscall_to_match, int nr_args, int min, int max)
+static int limit_syscall_range(int syscall_to_match, int nr_args, __u32 min, __u32 max, __u32 or_eq)
 {
     static struct sock_filter syscall_filter[BPF_MAXINSNS];
 
@@ -108,6 +108,9 @@ static int limit_syscall_range(int syscall_to_match, int nr_args, int min, int m
 
     for (int i = 0; i < nr_args; ++i) {
         add_bpf_stmt(syscall_filter, &pos, BPF_LD + BPF_W + BPF_ABS, syscall_arg(i));
+        if (or_eq != 0) {
+            add_bpf_jump(syscall_filter, &pos, BPF_JMP + BPF_JEQ + BPF_K, or_eq, 4, 0);
+        }
         add_bpf_jump(syscall_filter, &pos, BPF_JMP + BPF_JGE + BPF_K, min, 1, 0);
         add_bpf_stmt(syscall_filter, &pos, BPF_RET + BPF_K, SECCOMP_RET_ERRNO | EPERM);
         add_bpf_jump(syscall_filter, &pos, BPF_JMP + BPF_JGT + BPF_K, max, 0, 1);
@@ -128,6 +131,11 @@ void restrict_setuid_range(uid_t min_uid, uid_t max_uid, gid_t min_gid, gid_t ma
     gid_t min_gid16 = (min_gid > 65535) ? 65535 : min_gid;
     gid_t max_gid16 = (max_gid > 65535) ? 65535 : max_gid;
 
+    uid_t minus_one = (uid_t) -1;
+#ifdef __i386__
+    __u16 minus_one16 = (__u16) -1;
+#endif // defined(__i386__)
+
     /* Apply a seccomp BPF to ourselves that disallows all setuid- and
      * setgid-like calls if the first argument is 0.  The list of calls comes from
      * the descriptions of CAP_SETUID and CAP_SETGID in capabilities(7), although
@@ -146,29 +154,43 @@ void restrict_setuid_range(uid_t min_uid, uid_t max_uid, gid_t min_gid, gid_t ma
     if (apply_seccomp_filter(arch_filter, sizeof(arch_filter) / sizeof(arch_filter[0])) != 0) {
         return;
     }
-#ifdef __i386__
-    limit_syscall_range(__NR_setfsuid32, 1, min_uid, max_uid);
-    limit_syscall_range(__NR_setuid32, 1, min_uid, max_uid);
-    limit_syscall_range(__NR_setreuid32, 2, min_uid, max_uid);
-    limit_syscall_range(__NR_setresuid32, 3, min_uid, max_uid);
-#endif  // defined(__i386__)
-
-    limit_syscall_range(__NR_setfsuid, 1, min_uid16, max_uid16);
-    limit_syscall_range(__NR_setuid, 1, min_uid16, max_uid16);
-    limit_syscall_range(__NR_setreuid, 2, min_uid16, max_uid16);
-    limit_syscall_range(__NR_setresuid, 3, min_uid16, max_uid16);
 
 #ifdef __i386__
-    limit_syscall_range(__NR_setfsgid32, 1, min_gid, max_gid);
-    limit_syscall_range(__NR_setgid32, 1, min_gid, max_gid);
-    limit_syscall_range(__NR_setregid32, 2, min_gid, max_gid);
-    limit_syscall_range(__NR_setresgid32, 3, min_gid, max_gid);
-#endif  // defined(__i386__)
+    /* Newer, 32-bit uid_t/gid_t syscalls. */
+    limit_syscall_range(__NR_setfsuid32, 1, min_uid, max_uid, minus_one);
+    limit_syscall_range(__NR_setuid32, 1, min_uid, max_uid, 0);
+    limit_syscall_range(__NR_setreuid32, 2, min_uid, max_uid, minus_one);
+    limit_syscall_range(__NR_setresuid32, 3, min_uid, max_uid, minus_one);
 
-    limit_syscall_range(__NR_setfsgid, 1, min_gid16, max_gid16);
-    limit_syscall_range(__NR_setgid, 1, min_gid16, max_gid16);
-    limit_syscall_range(__NR_setregid, 2, min_gid16, max_gid16);
-    limit_syscall_range(__NR_setresgid, 3, min_gid16, max_gid16);
+    limit_syscall_range(__NR_setfsgid32, 1, min_gid, max_gid, minus_one);
+    limit_syscall_range(__NR_setgid32, 1, min_gid, max_gid, 0);
+    limit_syscall_range(__NR_setregid32, 2, min_gid, max_gid, minus_one);
+    limit_syscall_range(__NR_setresgid32, 3, min_gid, max_gid, minus_one);
+
+    /* Older 16-bit old_uid_t/old_gid_t syscalls. */
+    limit_syscall_range(__NR_setfsuid, 1, min_uid16, max_uid16, minus_one16);
+    limit_syscall_range(__NR_setuid, 1, min_uid16, max_uid16, 0);
+    limit_syscall_range(__NR_setreuid, 2, min_uid16, max_uid16, minus_one16);
+    limit_syscall_range(__NR_setresuid, 3, min_uid16, max_uid16, minus_one16);
+
+    limit_syscall_range(__NR_setfsgid, 1, min_gid16, max_gid16, minus_one16);
+    limit_syscall_range(__NR_setgid, 1, min_gid16, max_gid16, 0);
+    limit_syscall_range(__NR_setregid, 2, min_gid16, max_gid16, minus_one16);
+    limit_syscall_range(__NR_setresgid, 3, min_gid16, max_gid16, minus_one16);
+
+#else // not defined(__i386__)
+    /* Just one set of 32-bit uid_t/gid_t syscalls to worry about. */
+    limit_syscall_range(__NR_setfsuid, 1, min_uid, max_uid, minus_one);
+    limit_syscall_range(__NR_setuid, 1, min_uid, max_uid, 0);
+    limit_syscall_range(__NR_setreuid, 2, min_uid, max_uid, minus_one);
+    limit_syscall_range(__NR_setresuid, 3, min_uid, max_uid, minus_one);
+
+    limit_syscall_range(__NR_setfsgid, 1, min_gid, max_gid, minus_one);
+    limit_syscall_range(__NR_setgid, 1, min_gid, max_gid, 0);
+    limit_syscall_range(__NR_setregid, 2, min_gid, max_gid, minus_one);
+    limit_syscall_range(__NR_setresgid, 3, min_gid, max_gid, minus_one);
+#endif
+
 #else
     ap_log_error(APLOG_MARK, APLOG_INFO, APR_SUCCESS, ap_server_conf,
                  "Your platform or architecture does not support seccomp v2; "

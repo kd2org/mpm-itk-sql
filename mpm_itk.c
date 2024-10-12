@@ -13,14 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  * 
- * Portions copyright 2005-2013 Steinar H. Gunderson <sgunderson@bigfoot.com>.
+ * Portions copyright 2005-2014 Steinar H. Gunderson <sgunderson@bigfoot.com>.
  * Licensed under the same terms as the rest of Apache.
  *
  * Portions copyright 2008 Knut Auvor Grythe <knut@auvor.no>.
  * Licensed under the same terms as the rest of Apache.
  */
 
-#define MPMITK_VERSION "2.4.6-01"
+#define MPMITK_VERSION "2.4.7-02"
 
 #include "config.h"
 

@@ -1,5 +1,5 @@
-This is a prerelease version of mpm-itk for Apache 2.4.5 or newer.
-2.4.4 or before will not work; for 2.2.x, there's an entirely different
+This is a prerelease version of mpm-itk for Apache 2.4.7 or newer.
+2.4.6 or before will not work; for 2.2.x, there's an entirely different
 patch set (see http://mpm-itk.sesse.net/).
 
 It is much less tested than the 2.2.x series, so exercise caution;
