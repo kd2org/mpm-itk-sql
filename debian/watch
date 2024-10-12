@@ -1,0 +1,3 @@
+version=4
+
+http://mpm-itk.sesse.net/mpm-itk-(\d[\d.-]+).tar.gz
