@@ -1,9 +1,12 @@
 Source: mpm-itk
 Priority: optional
-Maintainer: Steinar H. Gunderson <sesse@debian.org>
+Maintainer: Package Salvaging Team <team+salvage@tracker.debian.org>
+Uploaders:Steinar H. Gunderson <sesse@debian.org>
 Build-Depends: debhelper (>= 9), dh-apache2, apache2-dev, libcap-dev [linux-any]
 Standards-Version: 3.9.4
 Section: web
+Vcs-Git: https://salsa.debian.org/salvage-team/mpm-itk.git
+Vcs-Browser: https://salsa.debian.org/salvage-team/mpm-itk
 Homepage: http://mpm-itk.sesse.net/
 
 Package: libapache2-mpm-itk
