@@ -20,7 +20,7 @@ binary-arch:
 	dh_prep
 	dh_installdirs
 	dh_install .libs/mpm_itk.so `apxs2 -q LIBEXECDIR`
-	dh_installchangelogs 
+	dh_installchangelogs
 	dh_installdocs
 	dh_install
 	# --noenable because we need special logic to switch to prefork
