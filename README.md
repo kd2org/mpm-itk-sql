@@ -2,6 +2,8 @@
 
 This is a version of mpm-itk that adds the ability to get the configuration from a database (with `mod_dbd`), and also to configure the document root.
 
+This repository is a fork based on the repo from [Debian](https://salsa.debian.org/salvage-team/mpm-itk).
+
 ## Description
 
 apache2-mpm-itk (just mpm-itk for short) is an MPM (Multi-Processing Module) for the Apache web server. mpm-itk allows you to run each of your vhost under a separate uid and gid—in short, the scripts and configuration files for one vhost no longer have to be readable for all the other vhosts.
