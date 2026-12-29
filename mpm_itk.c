@@ -984,8 +984,9 @@ static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
         }
         else if (ap_cstr_casecmp(name, "NiceValue") == 0) {
             int v = atoi(value);
-            if (v < -20) {
-                v = -20;
+            /* Don't allow to have a nice value that is below zero */
+            if (v < 0) {
+                v = 0;
             }
             else if (v > 19) {
                 v = 19;

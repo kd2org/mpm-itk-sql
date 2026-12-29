@@ -121,6 +121,8 @@ This can be useful if, say, half of your vhosts depend on some NFS server; if th
 
 Lets you nice some requests down, to give them less CPU time.
 
+This is limited to 0. You can't have a negative value.
+
 ### EnableCapabilities
 
 (Apache 2.4 or newer only)
