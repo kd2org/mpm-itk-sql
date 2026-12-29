@@ -1,0 +1,164 @@
+# Apache2 ITK-SQL
+
+This is a version of mpm-itk that adds the ability to get the configuration from a database (with `mod_dbd`), and also to configure the document root.
+
+## Description
+
+apache2-mpm-itk (just mpm-itk for short) is an MPM (Multi-Processing Module) for the Apache web server. mpm-itk allows you to run each of your vhost under a separate uid and gid—in short, the scripts and configuration files for one vhost no longer have to be readable for all the other vhosts.
+
+mpm-itk is based on the traditional prefork MPM, which means it's non-threaded; in short, this means you can run non-thread-aware code (like many PHP extensions) without problems. On the other hand, you lose out to any performance benefit you'd get with threads, of course; you'd have to decide for yourself if that's worth it or not. You will also take an additional performance hit over prefork, since there's an extra fork per request.
+
+## Configuration
+
+`MaxClientsVHost` can only be set inside a VirtualHost directive. All others can be set wherever you'd like in the Apache configuration, except in `.htaccess`.
+
+The new configuration settings over the prefork MPM are:
+
+### ITKConfigSQL "query"
+
+This is a SQL query that can return the following columns:
+
+* `uid`: a numeric user ID (same as `AssignUserID #1234 #1234`)
+* `gid`: a numeric group ID
+* `user`: a user name (same as `AssignUserID username groupname`)
+* `group`: a group name
+* `DocumentRoot`: a path to the document root for this virtual host
+* `MaxClientsVHost`
+* `NiceValue`
+
+If some columns are missing from the result, the module falls back to the configured directives. For example if the SQL result doesn't return `group` nor `gid`, the value of `AssignGroupIDExpr` or `AssignUserID` is used.
+
+Same if the SQL query returns no result.
+
+The SQL query may contain specific parameters as `%s` (see `ITKConfigParam`). Each parameter is an emulated statement parameter.
+
+The SQL query can also contain specifiers, like in [mod_vhost_alias](https://httpd.apache.org/docs/2.4/en/mod/mod_vhost_alias.html).
+
+The difference with mod_vhost_alias is that each specifier is a an emulated statement parameter, not an interpolated string, so you have to use SQL concatenation functions.
+
+Example:
+
+```
+ITKConfigSQL "SELECT \
+	id + 5000 AS uid, \
+	id + 5000 AS gid, \
+	10 AS MaxClientsVHost, \
+	CONCAT('/var/www/users/', MD5(%0)) AS DocumentRoot
+	FROM users
+	WHERE domain = CONCAT(%-2, '.', %-1)
+		AND subdomain = %-3;"
+```
+
+For a request coming on `subdomain.example.org`, the `WHERE` will actually look like this:
+
+```
+domain = CONCAT('example', '.', 'org') AND subdomain = 'subdomain'
+```
+
+If you are using this directive, you need to have `mod_dbd` installed and enabled, and you also need to configure it. Here is an example:
+
+```
+DBDriver mysql
+DBDParams host=localhost,dbname=test,user=me,pass=secret
+```
+
+### ITKConfigParam N "expr"
+
+This is used to specify additional parameters in the SQL query.
+
+```
+ITKConfigParam 1 "%{HTTP_HOST}"
+```
+
+### AssignUserID
+
+Takes two parameters, uid and gid (or really, user name and group name; use `#<uid>` if you want to specify a raw uid).
+
+Specifies what uid and gid the vhost will run as (after parsing the request etc., of course).
+
+Note that if you do not assign a user ID, the default one from Apache will be used.
+
+### AssignUserIDExpr, AssignGroupIDExpr
+
+(Apache 2.4 or newer only)
+
+Like `AssignUserID`, but takes in an Apache expression to dynamically choose user or group.
+
+They are quite powerful, although how to use them is perhaps nonobvious. The easiest way to use them is by combining with mod_rewrite, for instance like this:
+
+```
+RewriteEngine on
+RewriteRule /~([a-z]+)/ - [E=ITKUID:$1]
+AssignUserIDExpr %{reqenv:ITKUID}
+```
+
+This will cause e.g. /~sesse/foo to be run as the user “sesse” (and /~root/foo to be run as user “root”, so beware!).
+
+### MaxClientsVHost
+
+A separate `MaxClients` for the vhost.
+
+This can be useful if, say, half of your vhosts depend on some NFS server; if the NFS server goes down, you do not want the children waiting forever on NFS to take the non-NFS-dependent hosts down. This can thus act as a safety measure, giving “server too busy” on the NFS-dependent vhosts while keeping the other ones happily running.
+
+(Of course, you could use it to simply keep one site from eating way too much resources, but there are probably better ways of doing that.)
+
+### NiceValue
+
+Lets you nice some requests down, to give them less CPU time.
+
+
+### EnableCapabilities
+
+(Apache 2.4 or newer only)
+
+Drop most root capabilities in the parent process, and instead run as the user given by the User/Group directives with some extra capabilities (in particular setuid). Somewhat more secure (especially when coupled with LimitUIDRange above), but can cause problems when serving from filesystems that do not honor capabilities, such as NFS.
+
+### LimitUIDRange, LimitGIDRange
+
+(Apache 2.4 or newer only)
+
+Restrict setuid() and setgid() calls to a given range, possibly increasing security somewhat.
+
+Note that this requires seccomp v2 (Linux 3.5.0 or newer). Also, due to technical reasons, setgroups() is not restricted, so a rogue process can still get any group it might want. Still, performing a successful attack will be somewhat trickier than otherwise.
+
+Example: `LimitUIDRange 1000 2000` to allow only uids from 1000 to 2000, inclusive.
+
+## Quirks and warnings
+
+Since mpm-itk has to be able to `setuid()`, it runs as root (although restricted with POSIX capabilities and seccomp v2 where possible) until the request is parsed and the vhost determined. This means that any code execution hole before the request is parsed will be a potential root security hole. (The most likely place is probably in mod_ssl.) This is not likely to change in the near future, as socket passing, the most likely alternative solution, is very hard to get to work properly in a number of common use cases (e.g. SSL).
+
+The lack of socket passing also leads to another minor quirk: If you connect to httpd, make a request and then make a request on the same connection that gets handled by a different uid, mpm-itk simply shuts down the connection. This is perfectly legal according to RFC 2616 section 8.1.4, and all major clients seem to handle it well; the web server simply simulates a timeout, and the client just opens a new connection and retries the request. However, there is a small performance hit, and thus you should avoid including content from multiple uids in the same page.
+
+Note that mpm-itk is nowhere as tested as, say, prefork. That being said, it's being run in production at several sites in the world, both hobbyist and commercial, some as large as ~10 million hits a day.
+
+## Licensing
+
+mpm-itk is licensed under the Apache License, version 2.0, like the rest of Apache.
+
+## Compilation
+
+If you cannot use a distribution package, you should strive to use the 2.4.x series; it is much easier to install then the 2.2.x series. Simply run ./configure && make && sudo make install from the unpacked mpm-itk directory, which will build and install the module. (If apxs if not in your path, you'll need to give something like --with-apxs=/usr/local/apache2/bin/apxs to configure.) You can then write LoadModule mpm_itk_module modules/mpm_itk.so in your httpd.conf. Remember that mpm-itk only works with non-threaded MPMs, such as the prefork MPM.
+
+This is a prerelease version of mpm-itk for Apache 2.4.7 or newer.
+2.4.6 or before will not work; for 2.2.x, there's an entirely different
+patch set (see http://mpm-itk.sesse.net/).
+
+It is much less tested than the 2.2.x series, so exercise caution;
+however, several organizations do run it in production. Follow the
+mpm-itk mailing list (http://lists.err.no/mailman/listinfo/mpm-itk)
+for more information as it becomes available.
+
+To build, simply run configure and then make; you may have to adjust the apxs
+path, e.g.
+
+  ./configure --with-apxs=apxs2
+
+or
+
+  ./configure --with-apxs=/usr/local/apache2/bin/apxs
+
+Similarly, make install (as root) will install the module, after which you can add
+
+  LoadModule mpm_itk_module modules/mpm_itk.so
+
+to your httpd.conf.
