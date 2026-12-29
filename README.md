@@ -4,6 +4,8 @@ This is a version of mpm-itk that adds the ability to get the configuration from
 
 This repository is a fork based on the repo from [Debian](https://salsa.debian.org/salvage-team/mpm-itk).
 
+This replaces the ITK module, you can't have this one and the original one at the same time.
+
 ## Description
 
 apache2-mpm-itk (just mpm-itk for short) is an MPM (Multi-Processing Module) for the Apache web server. mpm-itk allows you to run each of your vhost under a separate uid and gid—in short, the scripts and configuration files for one vhost no longer have to be readable for all the other vhosts.
@@ -18,6 +20,7 @@ sudo a2enmod dbd
 ./configure
 make
 sudo make install
+sudo a2enmod itk
 sudo apache2ctl restart
 ```
 
