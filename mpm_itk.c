@@ -663,6 +663,17 @@ static const char *limit_uid_range(cmd_parms *cmd, void *dummy, const char *min_
 
     ap_itk_min_uid = atoi(min_arg);
     ap_itk_max_uid = atoi(max_arg);
+    if (ap_itk_min_uid < 1 || ap_itk_max_uid < ap_itk_min_uid) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, NULL,
+                     "LimitUIDRange %d %d is invalid; uid 0 is never "
+                     "allowed, so the minimum has been set to 1 (and any "
+                     "maximum below it made 1).",
+                     ap_itk_min_uid, ap_itk_max_uid);
+        ap_itk_min_uid = 1;
+        if (ap_itk_max_uid < 1) {
+            ap_itk_max_uid = 1;
+        }
+    }
     return NULL;
 }
 
@@ -675,6 +686,17 @@ static const char *limit_gid_range(cmd_parms *cmd, void *dummy, const char *min_
 
     ap_itk_min_gid = atoi(min_arg);
     ap_itk_max_gid = atoi(max_arg);
+    if (ap_itk_min_gid < 1 || ap_itk_max_gid < ap_itk_min_gid) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, NULL,
+                     "LimitGIDRange %d %d is invalid; gid 0 is never "
+                     "allowed, so the minimum has been set to 1 (and any "
+                     "maximum below it made 1).",
+                     ap_itk_min_gid, ap_itk_max_gid);
+        ap_itk_min_gid = 1;
+        if (ap_itk_max_gid < 1) {
+            ap_itk_max_gid = 1;
+        }
+    }
     return NULL;
 }
 
@@ -772,8 +794,7 @@ static const char *set_nice_value (cmd_parms *cmd, void *ptr, const char *arg)
 /* == ITKConfigSQL / ITKConfigParam: retrieve per-vhost directives from a RDBMS ==
  *
  * Example:
- *   ITKConfigSQL "SELECT id + 20000 AS uid,
- *                        10 AS MaxClientsVHost
+ *   ITKConfigSQL "SELECT id + 20000 AS uid
  *                 FROM clients WHERE domain = %s;"
  *   ITKConfigParam 1 "%{SERVER_NAME}"
  *
@@ -782,7 +803,6 @@ static const char *set_nice_value (cmd_parms *cmd, void *ptr, const char *arg)
  *   gid             -> numeric gid
  *   user            -> user name, resolved via getpwnam()
  *   group           -> group name, resolved via getgrnam()
- *   MaxClientsVHost -> per-vhost max clients
  *   NiceValue       -> per-vhost nice priority (-20..19)
  *   DocumentRoot    -> absolute path used as the per-vhost document root
  *
@@ -795,7 +815,7 @@ static const char *set_nice_value (cmd_parms *cmd, void *ptr, const char *arg)
  * would be ambiguous, so it is refused.
  *
  * Resolution order: a column returned by the DB row overrides the regular
- * directives (AssignUserID/Expr, AssignGroupIDExpr, MaxClientsVHost,
+ * directives (AssignUserID/Expr, AssignGroupIDExpr,
  * NiceValue, DocumentRoot) which act as defaults. If no ITKConfigSQL is
  * configured, or a value is not returned by the query, those directives
  * apply as before.
@@ -1031,6 +1051,7 @@ static void itk_dbd_result_init(itk_dbd_result_t *res)
     res->gid = (gid_t)-1;
     res->user = NULL;
     res->group = NULL;
+    res->max_clients_vhost = -1;
     res->nice_value = UNSET_NICE_VALUE;
     res->docroot = NULL;
     res->got = 0;
@@ -1181,7 +1202,7 @@ AP_INIT_TAKE1("NiceValue", set_nice_value, NULL, RSRC_CONF|ACCESS_CONF,
               "Set nice value for the given vhost, from -20 (highest priority) to 19 (lowest priority)."),
 AP_INIT_TAKE1("ITKConfigSQL", itk_config_sql, NULL, RSRC_CONF,
               "SQL SELECT returning per-vhost directives (uid, gid, user, "
-              "group, MaxClientsVHost, NiceValue)"),
+              "group, DocumentRoot, NiceValue)"),
 AP_INIT_TAKE2("ITKConfigParam", itk_config_param, NULL, RSRC_CONF,
               "Parameter expression (index, ap_expr) for ITKConfigSQL"),
 { NULL }
