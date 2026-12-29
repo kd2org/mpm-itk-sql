@@ -137,7 +137,10 @@ static APR_OPTIONAL_FN_TYPE(ap_dbd_prepare) *itk_dbd_prepare = NULL;
 /* Per-request result of the ITKConfigSQL lookup, cached in r->request_config
  * by itk_translate_name() and consumed by itk_post_perdir_config() so the
  * query runs once per request. The -1/NULL/UNSET sentinels mean "column not
- * returned by the row", in which case the static directive applies. */
+ * returned by the row", in which case the static directive applies. `got`
+ * records the outcome of the lookup itself (1 = a row was returned, 0 = no
+ * row, -1 = hard error) so later consumers can map it to a status (404 on
+ * no match, 503 on failure) even when the result was cached. */
 typedef struct {
     uid_t uid;
     gid_t gid;
@@ -146,6 +149,7 @@ typedef struct {
     int max_clients_vhost;
     int nice_value;
     const char *docroot;
+    int got;
 } itk_dbd_result_t;
 
 /* forward declarations (full definitions live with the directives below) */
@@ -154,6 +158,7 @@ static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
 static itk_dbd_result_t *itk_dbd_result_get(request_rec *r,
                                             itk_server_conf *sconf,
                                             int *got);
+static int itk_dbd_lookup_status(request_rec *r, itk_dbd_result_t *res);
 static int itk_translate_name(request_rec *r);
 
 static int itk_pre_drop_privileges(apr_pool_t *pool, server_rec *s)
@@ -319,12 +324,16 @@ static int itk_post_perdir_config(request_rec *r)
      * cached per request), where it also applied the DocumentRoot. Reuse it
      * here so the query runs once; fields left at their sentinel values
      * (-1/NULL/UNSET) fall back to the static directives. If the lookup only
-     * needs to run now (e.g. for a subrequest), do it without a docroot. */
+     * needs to run now (e.g. for a subrequest), do it without a docroot. The
+     * no-match (404) / failure (503) statuses are enforced here as well,
+     * since this hook runs for every request. */
     if (sconf->dbd_query != NULL) {
         int got = 0;
+        int status;
         dbd = itk_dbd_result_get(r, sconf, &got);
-        if (dbd == NULL || got < 0) {
-            return HTTP_INTERNAL_SERVER_ERROR;
+        status = itk_dbd_lookup_status(r, dbd);
+        if (status != OK) {
+            return status;
         }
     }
 
@@ -867,8 +876,9 @@ static const char *itk_config_param(cmd_parms *cmd, void *dummy, const char *ind
  * returned by the first row (sentinels left for columns the row does not
  * return). *out must already be initialized (see itk_dbd_result_init).
  * Returns  1 if a row was produced,
- *          0 if no row (or the value is absent), so static directives apply,
- *         -1 on a hard error (ambiguous user+uid / group+gid row).
+ *          0 if the query ran but no row matched, so static directives apply,
+ *         -1 on a hard error (no DB handle / missing statement / failed
+ *            query / ambiguous user+uid or group+gid row).
  */
 static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
                               itk_dbd_result_t *out)
@@ -893,7 +903,7 @@ static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
     if (db == NULL) {
         ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
                       "itk: ITKConfigSQL: no DB handle available");
-        return 0;
+        return -1;
     }
     driver = db->driver;
 
@@ -901,7 +911,7 @@ static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
     if (stmt == NULL) {
         ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
                       "itk: ITKConfigSQL: prepared statement not found");
-        return 0;
+        return -1;
     }
 
     /* Evaluate the ITKConfigParam expressions to strings, in order. */
@@ -917,7 +927,7 @@ static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
                 ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
                               "itk: ITKConfigSQL: error evaluating parameter %d: %s",
                               i + 1, err);
-                return 0;
+                return -1;
             }
             if (params[i] == NULL) {
                 params[i] = "";
@@ -947,7 +957,7 @@ static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
         errmsg = apr_dbd_error(driver, db->handle, rv);
         ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
                       "itk: ITKConfigSQL: query failed: %s", errmsg);
-        return 0;
+        return -1;
     }
 
     /* Only the first row is used. */
@@ -1032,12 +1042,14 @@ static void itk_dbd_result_init(itk_dbd_result_t *res)
     res->max_clients_vhost = -1;
     res->nice_value = UNSET_NICE_VALUE;
     res->docroot = NULL;
+    res->got = 0;
 }
 
 /* Fetch this request's lookup result, running the query (and caching it in
- * r->request_config) if it has not run yet. On hard lookup error returns NULL
- * with *got = -1; on "no row" *got = 0 while still returning a valid struct
- * (filled with sentinels) so callers can keep a single code path. */
+ * r->request_config) if it has not run yet. Returns a valid struct with
+ * *got (and res->got) set to 1 when a row was returned, 0 when the query
+ * ran but matched no row (static directives apply), and -1 on a hard
+ * lookup error. */
 static itk_dbd_result_t *itk_dbd_result_get(request_rec *r,
                                             itk_server_conf *sconf,
                                             int *got)
@@ -1046,7 +1058,7 @@ static itk_dbd_result_t *itk_dbd_result_get(request_rec *r,
         ap_get_module_config(r->request_config, &mpm_itk_module);
 
     if (res != NULL) {
-        *got = 1; /* already cached (by itk_translate_name or a previous call) */
+        *got = res->got; /* already cached (by itk_translate_name or a previous call) */
         return res;
     }
 
@@ -1054,28 +1066,51 @@ static itk_dbd_result_t *itk_dbd_result_get(request_rec *r,
     itk_dbd_result_init(res);
 
     if (sconf->dbd_query != NULL) {
-        int rc = itk_run_dbd_lookup(r, sconf, res);
-        if (rc < 0) {
-            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
-                          "itk: ITKConfigSQL lookup failed");
-            *got = -1;
-            return NULL;
-        }
-        *got = rc;
+        res->got = itk_run_dbd_lookup(r, sconf, res);
     }
     else {
-        *got = 0;
+        res->got = 0;
     }
 
     ap_set_module_config(r->request_config, &mpm_itk_module, res);
+    *got = res->got;
     return res;
+}
+
+/* Map the outcome of this request's ITKConfigSQL lookup to an HTTP status:
+ * a failed lookup (DB down, bad statement, ...) is reported as 503, and a
+ * query that matches no row as 404.
+ *
+ *  -1 (error)   -> HTTP_SERVICE_UNAVAILABLE (503).
+ *   0 (no row)  -> HTTP_NOT_FOUND (404).
+ *   1 (row)     -> OK.
+ * Returns the HTTP status to return from the hook, or OK to continue.
+ * res may be NULL (a failed or not-yet-cached lookup). */
+static int itk_dbd_lookup_status(request_rec *r, itk_dbd_result_t *res)
+{
+    int got = res ? res->got : 0;
+
+    if (got < 0) {
+        ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                      "itk: ITKConfigSQL lookup failed, returning %d",
+                      HTTP_SERVICE_UNAVAILABLE);
+        return HTTP_SERVICE_UNAVAILABLE;
+    }
+    if (got == 0) {
+        ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                      "itk: ITKConfigSQL matched no row, returning %d",
+                      HTTP_NOT_FOUND);
+        return HTTP_NOT_FOUND;
+    }
+
+    return OK;
 }
 
 /* Apply the DocumentRoot returned by ITKConfigSQL. Runs early, in
  * translate_name, so file serving and <Directory> access control see the
  * per-vhost root (same approach as mod_vhost_alias). Returns OK when it
  * applied a docroot (which stops the rest of the translate chain), DECLINED
- * when there is nothing to do and HTTP_INTERNAL_SERVER_ERROR on failure. */
+ * when there is nothing to do and 404/503 on a no-match/failed lookup. */
 static int itk_translate_name(request_rec *r)
 {
     itk_server_conf *sconf =
@@ -1083,6 +1118,7 @@ static int itk_translate_name(request_rec *r)
                                                  &mpm_itk_module);
     itk_dbd_result_t *res;
     int got = 0;
+    int status;
     const char *docroot;
 
     if (sconf->dbd_query == NULL) {
@@ -1090,11 +1126,16 @@ static int itk_translate_name(request_rec *r)
     }
 
     res = itk_dbd_result_get(r, sconf, &got);
-    if (res == NULL) {
-        return got < 0 ? HTTP_INTERNAL_SERVER_ERROR : DECLINED;
+
+    /* Enforce the lookup status before doing anything else, so a failed
+     * lookup (503) or a lookup without a match (404) is reported even when
+     * the vhost has no DB-provided docroot. */
+    status = itk_dbd_lookup_status(r, res);
+    if (status != OK) {
+        return status;
     }
 
-    if (res->docroot == NULL) {
+    if (res == NULL || res->docroot == NULL) {
         return DECLINED; /* no DB docroot: core translates from DocumentRoot */
     }
 

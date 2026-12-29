@@ -44,7 +44,11 @@ This is a SQL query that can return the following columns:
 
 If some columns are missing from the result, the module falls back to the configured directives. For example if the SQL result doesn't return `group` nor `gid`, the value of `AssignGroupIDExpr` or `AssignUserID` is used.
 
-Same if the SQL query returns no result.
+If the SQL query returned no result, a 404 error is raised.
+
+If the query failed (eg. server timeout), a 503 error is raised.
+
+Use `ErrorDocument` to set a custom error page.
 
 The SQL query may contain specific parameters as `%s` (see `ITKConfigParam`). Each parameter is an emulated statement parameter.
 
