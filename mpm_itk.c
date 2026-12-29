@@ -763,9 +763,8 @@ static const char *set_nice_value (cmd_parms *cmd, void *ptr, const char *arg)
  * Example:
  *   ITKConfigSQL "SELECT id + 20000 AS uid,
  *                        10 AS MaxClientsVHost
- *                 FROM clients WHERE domain = %s AND subdomain = %s;"
- *   ITKConfigParam 1 "%{HTTP_HOST}"
- *   ITKConfigParam 2 "%{HTTP_HOST}"
+ *                 FROM clients WHERE domain = %s;"
+ *   ITKConfigParam 1 "%{SERVER_NAME}"
  *
  * Supported result columns (matched case-insensitively):
  *   uid             -> numeric uid           (NOT name-based; avoids getpwnam)
