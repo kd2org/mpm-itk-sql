@@ -560,11 +560,11 @@ static apr_status_t itk_dirwalk_stat(apr_finfo_t *finfo, request_rec *r,
 {
     apr_status_t status = apr_stat(finfo, r->filename, wanted, r->pool);
     if (ap_has_irreversibly_setuid && r->main == NULL && APR_STATUS_IS_EACCES(status)) {
-         ap_log_rerror(APLOG_MARK, APLOG_WARNING, status, r,
-                       "Couldn't read %s, closing connection.",
-                       r->filename);
-         ap_lingering_close(r->connection);
-   exit(0);
+        ap_log_rerror(APLOG_MARK, APLOG_WARNING, status, r,
+                      "Couldn't read %s, closing connection.",
+                      r->filename);
+        ap_lingering_close(r->connection);
+        exit(0);
     }
     return status;
 }
@@ -575,7 +575,7 @@ static apr_status_t itk_open_htaccess(request_rec *r,
                                       ap_configfile_t **conffile, const char **full_name)
 {
     int status;
-         
+
     if (!ap_has_irreversibly_setuid || r->main != NULL) {
         return AP_DECLINED;
     }
@@ -584,13 +584,13 @@ static apr_status_t itk_open_htaccess(request_rec *r,
     status = ap_pcfg_openfile(conffile, r->pool, *full_name);
 
     if (APR_STATUS_IS_EACCES(status)) {
-         ap_log_rerror(APLOG_MARK, APLOG_WARNING, errno, r,
-                       "Couldn't read %s, closing connection.",
-                       *full_name);
-         ap_lingering_close(r->connection);
-   exit(0);
+        ap_log_rerror(APLOG_MARK, APLOG_WARNING, errno, r,
+                      "Couldn't read %s, closing connection.",
+                      *full_name);
+        ap_lingering_close(r->connection);
+        exit(0);
     }
- 
+
     return status;
 }
 
@@ -680,7 +680,7 @@ static const char *enable_caps(cmd_parms *cmd, void *dummy, int arg)
 }
 #endif
 
- 
+
 static const char *assign_user_id_expr (cmd_parms *cmd, void *ptr, const char *user_name_expr)
 {
     itk_per_dir_conf *dconf = (itk_per_dir_conf *) ptr;
