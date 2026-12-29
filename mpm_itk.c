@@ -65,6 +65,8 @@
 #include "ap_mmn.h"
 #include "apr_poll.h"
 #include "ap_expr.h"
+#include "apr_dbd.h"
+#include "mod_dbd.h"
 
 #include "seccomp.h"
 
@@ -112,6 +114,11 @@ typedef struct
 typedef struct
 {
     int max_clients_vhost;
+    /* per-vhost DB lookups (ITKConfigSQL) */
+    const char *dbd_query;     /* raw SQL, prepared via mod_dbd */
+    const char *dbd_label;     /* statement label (the SQL itself) */
+    ap_expr_info_t **dbd_params;
+    int dbd_nparams;
 } itk_server_conf;
 
 AP_DECLARE_DATA int ap_has_irreversibly_setuid = 0;
@@ -119,6 +126,19 @@ AP_DECLARE_DATA int ap_has_irreversibly_setuid = 0;
 /* Only in use if not enabling capabilities. */
 AP_DECLARE_DATA uid_t saved_unixd_uid = -1;
 AP_DECLARE_DATA gid_t saved_unixd_gid = -1;
+
+/* Optional functions from mod_dbd, resolved in itk_pre_config() (before the
+ * configuration files are parsed). They stay NULL when mod_dbd is not loaded
+ * or not built: ITKConfigSQL then fails the config (like mod_rewrite's dbd:
+ * maps), so the admin is told to load mod_dbd. */
+static APR_OPTIONAL_FN_TYPE(ap_dbd_acquire) *itk_dbd_acquire = NULL;
+static APR_OPTIONAL_FN_TYPE(ap_dbd_prepare) *itk_dbd_prepare = NULL;
+
+/* forward declaration (full definition lives with the directives below) */
+static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
+                              uid_t *out_uid, gid_t *out_gid,
+                              const char **out_user, const char **out_group,
+                              int *out_max_clients_vhost, int *out_nice_value);
 
 static int itk_pre_drop_privileges(apr_pool_t *pool, server_rec *s)
 {
@@ -278,37 +298,73 @@ static int itk_post_perdir_config(request_rec *r)
         (itk_server_conf *) ap_get_module_config(r->server->module_config, &mpm_itk_module);
     itk_per_dir_conf *dconf;
 
-    /* Enforce MaxClientsVhost. */
-    if (sconf->max_clients_vhost > 0) {
-        worker_score *ws;
-        char my_vhost[sizeof(ws->vhost)];
-        apr_snprintf(my_vhost, sizeof(my_vhost), "%s:%d",
-                     r->server->server_hostname,
-                     r->connection->local_addr->port);
+    /* Values returned by ITKConfigSQL, if a row was found. -1/NULL/UNSET
+     * mean "no such value" and fall back to the static directives. */
+    uid_t dbd_uid = (uid_t)-1;
+    gid_t dbd_gid = (gid_t)-1;
+    const char *dbd_user = NULL;
+    const char *dbd_group = NULL;
+    int dbd_max_clients_vhost = -1;
+    int dbd_nice_value = UNSET_NICE_VALUE;
 
-        int daemons_limit; 
-        ap_mpm_query(AP_MPMQ_HARD_LIMIT_DAEMONS, &daemons_limit);
-
-        int i, num_other_servers = 0;
-        for (i = 0; i < daemons_limit; ++i) {
-            worker_score *ws = ap_get_scoreboard_worker_from_indexes(i, 0);
-            if (ws->status >= SERVER_BUSY_READ && strcmp(ws->vhost, my_vhost) == 0)
-                ++num_other_servers;
-        }
-
-        if (num_other_servers > sconf->max_clients_vhost) {
-            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, NULL, \
-                "MaxClientsVhost reached for %s, refusing client.",
-                my_vhost);
-            return HTTP_SERVICE_UNAVAILABLE;
+    if (sconf->dbd_query != NULL) {
+        int got = itk_run_dbd_lookup(r, sconf, &dbd_uid, &dbd_gid, &dbd_user,
+                                     &dbd_group, &dbd_max_clients_vhost,
+                                     &dbd_nice_value);
+        if (got < 0) {
+            return HTTP_INTERNAL_SERVER_ERROR;
         }
     }
 
     dconf = (itk_per_dir_conf *) ap_get_module_config(r->per_dir_config, &mpm_itk_module);
-    if (dconf->nice_value != UNSET_NICE_VALUE &&
-        setpriority(PRIO_PROCESS, 0, dconf->nice_value)) {
-        _DBG("setpriority(): %s", strerror(errno));
-        err = 1;
+
+    /* Resolve MaxClientsVhost: DB row value overrides the static directive. */
+    {
+        int max_clients_vhost = sconf->max_clients_vhost;
+
+        if (dbd_max_clients_vhost >= 0) {
+            max_clients_vhost = dbd_max_clients_vhost;
+        }
+
+        if (max_clients_vhost > 0) {
+            worker_score *ws;
+            char my_vhost[sizeof(ws->vhost)];
+            apr_snprintf(my_vhost, sizeof(my_vhost), "%s:%d",
+                         r->server->server_hostname,
+                         r->connection->local_addr->port);
+
+            int daemons_limit;
+            ap_mpm_query(AP_MPMQ_HARD_LIMIT_DAEMONS, &daemons_limit);
+
+            int i, num_other_servers = 0;
+            for (i = 0; i < daemons_limit; ++i) {
+                worker_score *ws = ap_get_scoreboard_worker_from_indexes(i, 0);
+                if (ws->status >= SERVER_BUSY_READ && strcmp(ws->vhost, my_vhost) == 0)
+                    ++num_other_servers;
+            }
+
+            if (num_other_servers > max_clients_vhost) {
+                ap_log_error(APLOG_MARK, APLOG_WARNING, 0, NULL,
+                             "MaxClientsVhost reached for %s, refusing client.",
+                             my_vhost);
+                return HTTP_SERVICE_UNAVAILABLE;
+            }
+        }
+    }
+
+    /* Resolve NiceValue: DB row value overrides the static per-dir directive. */
+    {
+        int nice_value = dconf->nice_value;
+
+        if (dbd_nice_value != UNSET_NICE_VALUE) {
+            nice_value = dbd_nice_value;
+        }
+
+        if (nice_value != UNSET_NICE_VALUE &&
+            setpriority(PRIO_PROCESS, 0, nice_value)) {
+            _DBG("setpriority(): %s", strerror(errno));
+            err = 1;
+        }
     }
 
     wanted_uid = dconf->uid;
@@ -327,14 +383,14 @@ static int itk_post_perdir_config(request_rec *r)
       const char *err;
       wanted_username = ap_expr_str_exec(r, dconf->uid_expr, &err);
       if (err) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL, \
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
             "Error while parsing AssignUserIDExpr expression: %s",
             err);
         return HTTP_INTERNAL_SERVER_ERROR;
       }
 
       if (!(ent = getpwnam(wanted_username))) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL, \
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
             "AssignUserIDExpr returned '%s', which is not a valid user name",
             wanted_username);
         return HTTP_INTERNAL_SERVER_ERROR;
@@ -347,14 +403,14 @@ static int itk_post_perdir_config(request_rec *r)
       const char *err;
       const char *wanted_groupname = ap_expr_str_exec(r, dconf->gid_expr, &err);
       if (err) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL, \
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
             "Error while parsing AssignGroupIDExpr expression: %s",
             err);
         return HTTP_INTERNAL_SERVER_ERROR;
       }
 
       if (!(ent = getgrnam(wanted_groupname))) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL, \
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
             "AssignGroupIDExpr returned '%s', which is not a valid group name",
             wanted_groupname);
         return HTTP_INTERNAL_SERVER_ERROR;
@@ -362,6 +418,46 @@ static int itk_post_perdir_config(request_rec *r)
 
       wanted_gid = ent->gr_gid;
     }
+
+    /* A matching DB row overrides the static directives above.
+     * Numeric ids skip getpwnam/getgrnam; names are resolved to a number. */
+    if (dbd_user != NULL) {
+        struct passwd *ent = getpwnam(dbd_user);
+        if (!ent) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
+                "ITKConfigSQL returned user '%s', which is not a valid user name",
+                dbd_user);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        wanted_uid = ent->pw_uid;
+        wanted_username = dbd_user;
+    }
+    if (dbd_group != NULL) {
+        struct group *ent = getgrnam(dbd_group);
+        if (!ent) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
+                "ITKConfigSQL returned group '%s', which is not a valid group name",
+                dbd_group);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        wanted_gid = ent->gr_gid;
+    }
+    if (dbd_uid != (uid_t)-1) {
+        wanted_uid = dbd_uid;
+    }
+    if (dbd_gid != (gid_t)-1) {
+        wanted_gid = dbd_gid;
+    }
+
+    /* Debug: log what we are about to run as, and where it came from. */
+    ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                  "itk: running as uid=%d gid=%d username='%s' "
+                  "(itk: ITKConfigSQL uid=%d gid=%d user='%s' group='%s')",
+                  (int) wanted_uid, (int) wanted_gid,
+                  wanted_username ? wanted_username : "(null)",
+                  (int) dbd_uid, (int) dbd_gid,
+                  dbd_user ? dbd_user : "(null)",
+                  dbd_group ? dbd_group : "(null)");
 
     /* setuid() at least on the first request, but from there only if we need to change anything.
      * (Those requests will almost certainly fail.)
@@ -408,7 +504,7 @@ static int itk_post_perdir_config(request_rec *r)
              * connection; the RFCs allow us to just close the connection
              * at anytime, so we excercise our right. :-)
              */
-            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, NULL, \
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, NULL,
                 "Couldn't set uid/gid/priority, closing connection.");
             ap_lingering_close(r->connection);
             exit(0);
@@ -422,6 +518,8 @@ static int itk_post_perdir_config(request_rec *r)
 
     return OK;
 }
+
+
 
 /*
  * If we are in a persistent connection, we might end up in a state
@@ -481,9 +579,20 @@ static apr_status_t itk_open_htaccess(request_rec *r,
     return status;
 }
 
+/* Resolve the mod_dbd optional functions. Runs in pre_config, i.e. after all
+ * modules have registered (see comment in itk_hooks). If mod_dbd is absent
+ * they stay NULL and ITKConfigSQL fails the config at parse time. */
+static int itk_pre_config(apr_pool_t *p, apr_pool_t *plog, apr_pool_t *ptemp)
+{
+    itk_dbd_acquire = APR_RETRIEVE_OPTIONAL_FN(ap_dbd_acquire);
+    itk_dbd_prepare = APR_RETRIEVE_OPTIONAL_FN(ap_dbd_prepare);
+    return OK;
+}
+
 static void itk_hooks(apr_pool_t *p)
 {
     /* add our version component on init, and check that we are under prefork */
+    ap_hook_pre_config(itk_pre_config, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_post_config(itk_init_handler, NULL, NULL, APR_HOOK_MIDDLE);
 
     /* we need to hook into the privilege dropping both before and after mod_unixd */
@@ -632,6 +741,253 @@ static const char *set_nice_value (cmd_parms *cmd, void *ptr, const char *arg)
     return NULL;
 }
 
+
+/* == ITKConfigSQL / ITKConfigParam: retrieve per-vhost directives from a RDBMS ==
+ *
+ * Example:
+ *   ITKConfigSQL "SELECT id + 20000 AS uid,
+ *                        10 AS MaxClientsVHost
+ *                 FROM clients WHERE domain = %s AND subdomain = %s;"
+ *   ITKConfigParam 1 "%{HTTP_HOST}"
+ *   ITKConfigParam 2 "%{HTTP_HOST}"
+ *
+ * Supported result columns (matched case-insensitively):
+ *   uid             -> numeric uid           (NOT name-based; avoids getpwnam)
+ *   gid             -> numeric gid
+ *   user            -> user name, resolved via getpwnam()
+ *   group           -> group name, resolved via getgrnam()
+ *   MaxClientsVHost -> per-vhost max clients
+ *   NiceValue       -> per-vhost nice priority (-20..19)
+ *
+ * A single row must not set both user and uid (nor group and gid): that
+ * would be ambiguous, so it is refused.
+ *
+ * Resolution order: a column returned by the DB row overrides the regular
+ * directives (AssignUserID/Expr, AssignGroupIDExpr, MaxClientsVHost,
+ * NiceValue) which act as defaults. If no ITKConfigSQL is configured, or
+ * a value is not returned by the query, those directives apply as before.
+ *
+ * ITKConfigSQL requires mod_dbd to be loaded, otherwise it is a config
+ * error (like mod_rewrite's dbd: maps).
+ */
+
+static const char *itk_config_sql(cmd_parms *cmd, void *dummy, const char *query)
+{
+    itk_server_conf *c = ap_get_module_config(cmd->server->module_config,
+                                              &mpm_itk_module);
+
+    if (query == NULL || *query == '\0') {
+        return "ITKConfigSQL: no SQL statement given";
+    }
+
+    /* mod_dbd must be loaded for ITKConfigSQL to work. Fail the config
+     * (like mod_rewrite does for dbd: maps) if it is missing. */
+    if (itk_dbd_prepare == NULL || itk_dbd_acquire == NULL) {
+        return "ITKConfigSQL requires mod_dbd to be loaded";
+    }
+
+    /* mod_rewrite's dbd: map uses the query itself as the statement label.
+     * Prepared at config time: ap_dbd_prepare may only run at startup. */
+    c->dbd_query = apr_pstrdup(cmd->pool, query);
+    c->dbd_label = apr_pstrdup(cmd->pool, query);
+    itk_dbd_prepare(cmd->server, query, c->dbd_label);
+
+    return NULL;
+}
+
+/* ITKConfigParam N "expr": bind an Apache expression to the Nth %s of ITKConfigSQL. */
+static const char *itk_config_param(cmd_parms *cmd, void *dummy, const char *index,
+                                    const char *expr)
+{
+    itk_server_conf *c = ap_get_module_config(cmd->server->module_config,
+                                              &mpm_itk_module);
+    ap_expr_info_t *parsed;
+    const char *err = NULL;
+    long n;
+
+    if (expr == NULL || *expr == '\0') {
+        return "ITKConfigParam: no expression given";
+    }
+    if (index == NULL || index[0] < '0' || index[0] > '9') {
+        return "ITKConfigParam: parameter index must be a positive integer";
+    }
+
+    n = strtol(index, NULL, 10);
+    if (n < 1 || n > 32) {
+        return "ITKConfigParam: parameter index must be between 1 and 32";
+    }
+
+    parsed = ap_expr_parse_cmd_mi(cmd, expr, AP_EXPR_FLAG_STRING_RESULT, &err, NULL,
+                                  AP_CORE_MODULE_INDEX);
+    if (err) {
+        return apr_pstrcat(cmd->pool, "ITKConfigParam: ", err, NULL);
+    }
+
+    if (c->dbd_nparams == 0) {
+        c->dbd_params = apr_pcalloc(cmd->pool, sizeof(ap_expr_info_t *) * 33);
+    }
+    if (n > c->dbd_nparams) {
+        c->dbd_nparams = (int) n;
+    }
+    c->dbd_params[n - 1] = parsed;
+
+    return NULL;
+}
+
+/* Run the ITKConfigSQL query once per request and export the columns.
+ * Returns  1 if a row was produced,
+ *          0 if no row (or the value is absent), so static directives apply,
+ *         -1 on a hard error (ambiguous user+uid / group+gid row).
+ */
+static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
+                              uid_t *out_uid, gid_t *out_gid,
+                              const char **out_user, const char **out_group,
+                              int *out_max_clients_vhost, int *out_nice_value)
+{
+    apr_status_t rv;
+    ap_dbd_t *db;
+    apr_dbd_prepared_t *stmt;
+    apr_dbd_results_t *res = NULL;
+    apr_dbd_row_t *row = NULL;
+    const apr_dbd_driver_t *driver;
+    const char **params;
+    const char *errmsg;
+    int i, ncols;
+
+    /* No ITKConfigSQL configured, or it was disabled because mod_dbd is
+     * missing: keep the static directives. */
+    if (sconf->dbd_query == NULL || itk_dbd_acquire == NULL) {
+        return 0;
+    }
+
+    db = itk_dbd_acquire(r);
+    if (db == NULL) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "itk: ITKConfigSQL: no DB handle available");
+        return 0;
+    }
+    driver = db->driver;
+
+    stmt = apr_hash_get(db->prepared, sconf->dbd_label, APR_HASH_KEY_STRING);
+    if (stmt == NULL) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "itk: ITKConfigSQL: prepared statement not found");
+        return 0;
+    }
+
+    /* Evaluate the ITKConfigParam expressions to strings, in order. */
+    if (sconf->dbd_nparams > 0) {
+        params = apr_pcalloc(r->pool, sizeof(char *) * (sconf->dbd_nparams + 1));
+        for (i = 0; i < sconf->dbd_nparams; ++i) {
+            const char *err = NULL;
+            /* Missing params bind empty strings; set ones must not fail. */
+            if (sconf->dbd_params[i] != NULL) {
+                params[i] = ap_expr_str_exec(r, sconf->dbd_params[i], &err);
+            }
+            if (err) {
+                ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                              "itk: ITKConfigSQL: error evaluating parameter %d: %s",
+                              i + 1, err);
+                return 0;
+            }
+            if (params[i] == NULL) {
+                params[i] = "";
+            }
+        }
+
+        ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                      "itk: ITKConfigSQL: running '%s' with %d parameter(s)",
+                      sconf->dbd_label, sconf->dbd_nparams);
+        for (i = 0; i < sconf->dbd_nparams; ++i) {
+            ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                          "itk: ITKConfigSQL: parameter %d = '%s'", i + 1, params[i]);
+        }
+
+        rv = apr_dbd_pselect(driver, r->pool, db->handle, &res, stmt,
+                             0, sconf->dbd_nparams, params);
+    }
+    else {
+        ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                      "itk: ITKConfigSQL: running '%s' with no parameters",
+                      sconf->dbd_label);
+        rv = apr_dbd_pselect(driver, r->pool, db->handle, &res, stmt,
+                             0, 0, NULL);
+    }
+
+    if (rv != 0) {
+        errmsg = apr_dbd_error(driver, db->handle, rv);
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "itk: ITKConfigSQL: query failed: %s", errmsg);
+        return 0;
+    }
+
+    /* Only the first row is used. */
+    rv = apr_dbd_get_row(driver, r->pool, res, &row, -1);
+    if (rv != 0) {
+        ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                      "itk: ITKConfigSQL: query '%s' returned no row, "
+                      "keeping static directives",
+                      sconf->dbd_label);
+        return 0; /* no row: leave config directives in place */
+    }
+
+    ncols = apr_dbd_num_cols(driver, res);
+
+    for (i = 0; i < ncols; ++i) {
+        const char *name, *value;
+        name = apr_dbd_get_name(driver, res, i);
+        value = apr_dbd_get_entry(driver, row, i);
+        if (name == NULL || value == NULL) {
+            continue;
+        }
+
+        ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                      "itk: ITKConfigSQL: returned column '%s' = '%s'",
+                      name, value);
+
+        if (ap_cstr_casecmp(name, "uid") == 0) {
+            *out_uid = (uid_t) strtol(value, NULL, 10);
+        }
+        else if (ap_cstr_casecmp(name, "gid") == 0) {
+            *out_gid = (gid_t) strtol(value, NULL, 10);
+        }
+        else if (ap_cstr_casecmp(name, "user") == 0) {
+            *out_user = apr_pstrdup(r->pool, value);
+        }
+        else if (ap_cstr_casecmp(name, "group") == 0) {
+            *out_group = apr_pstrdup(r->pool, value);
+        }
+        else if (ap_cstr_casecmp(name, "MaxClientsVHost") == 0) {
+            *out_max_clients_vhost = (int) strtol(value, NULL, 10);
+        }
+        else if (ap_cstr_casecmp(name, "NiceValue") == 0) {
+            int v = atoi(value);
+            if (v < -20) {
+                v = -20;
+            }
+            else if (v > 19) {
+                v = 19;
+            }
+            *out_nice_value = v;
+        }
+    }
+
+    /* user+uid or group+gid in the same row is ambiguous: refuse it. */
+    if (*out_user != NULL && *out_uid != (uid_t)-1) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "itk: ITKConfigSQL: row sets both user and uid, refusing");
+        return -1;
+    }
+    if (*out_group != NULL && *out_gid != (gid_t)-1) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "itk: ITKConfigSQL: row sets both group and gid, refusing");
+        return -1;
+    }
+
+    return 1;
+}
+
+
 static const command_rec itk_cmds[] = {
 AP_INIT_TAKE2("AssignUserID", assign_user_id, NULL, RSRC_CONF|ACCESS_CONF,
               "Tie a virtual host to a specific child process."),
@@ -657,6 +1013,11 @@ AP_INIT_TAKE1("MaxClientsVHost", set_max_clients_vhost, NULL, RSRC_CONF,
               "Maximum number of children alive at the same time for this virtual host."),
 AP_INIT_TAKE1("NiceValue", set_nice_value, NULL, RSRC_CONF|ACCESS_CONF,
               "Set nice value for the given vhost, from -20 (highest priority) to 19 (lowest priority)."),
+AP_INIT_TAKE1("ITKConfigSQL", itk_config_sql, NULL, RSRC_CONF,
+              "SQL SELECT returning per-vhost directives (uid, gid, user, "
+              "group, MaxClientsVHost, NiceValue)"),
+AP_INIT_TAKE2("ITKConfigParam", itk_config_param, NULL, RSRC_CONF,
+              "Parameter expression (index, ap_expr) for ITKConfigSQL"),
 { NULL }
 };
 
