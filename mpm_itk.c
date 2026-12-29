@@ -242,8 +242,8 @@ int itk_fork_process(conn_rec *c)
     int status;
     switch (pid) {
     case -1:
-  ap_log_error(APLOG_MARK, APLOG_ERR, errno, NULL, "fork: Unable to fork new process");
-  return HTTP_INTERNAL_SERVER_ERROR;
+      ap_log_error(APLOG_MARK, APLOG_ERR, errno, NULL, "fork: Unable to fork new process");
+      return HTTP_INTERNAL_SERVER_ERROR;
     case 0:
         /* Child; runs processing as usual, then dies.
          * This is a bit tricky in that we need to run ap_run_process_connection()
@@ -255,36 +255,36 @@ int itk_fork_process(conn_rec *c)
         ap_close_listeners();
         ap_run_process_connection(c);
         ap_lingering_close(c);
-  exit(0);
+        exit(0);
     default: /* parent; just wait for child to be done */
-  do {
-      child_pid = waitpid(pid, &status, 0);
-  } while (child_pid == -1 && errno == EINTR);
+      do {
+          child_pid = waitpid(pid, &status, 0);
+      } while (child_pid == -1 && errno == EINTR);
 
-  if (child_pid != pid || !WIFEXITED(status)) {
-      if (WIFSIGNALED(status)) {
-    ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "child died with signal %u", WTERMSIG(status));
-      } else if (WEXITSTATUS(status) != 0) {
-    ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "child exited with non-zero exit status %u", WEXITSTATUS(status));
-      } else {
-    ap_log_error(APLOG_MARK, APLOG_ERR, errno, NULL, "waitpid() failed");
+      if (child_pid != pid || !WIFEXITED(status)) {
+          if (WIFSIGNALED(status)) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "child died with signal %u", WTERMSIG(status));
+          } else if (WEXITSTATUS(status) != 0) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "child exited with non-zero exit status %u", WEXITSTATUS(status));
+          } else {
+        ap_log_error(APLOG_MARK, APLOG_ERR, errno, NULL, "waitpid() failed");
+          }
+          exit(1);
       }
-      exit(1);
-  }
 
         /*
-   * It is important that ap_lingering_close() is called in the child
-   * and not here, since some modules (like mod_ssl) needs to know the state
-   * from earlier in the connection to be able to finish correctly.
-   * However, we close the socket itself here so that we don't keep a
-   * reference to it around, and then set the socket pointer to NULL so
-   * that when prefork tries to close it, it goes into early exit.
-   */
-  apr_socket_close(ap_get_conn_socket(c));
-  ap_set_core_module_config(c->conn_config, NULL);
+         * It is important that ap_lingering_close() is called in the child
+         * and not here, since some modules (like mod_ssl) needs to know the state
+         * from earlier in the connection to be able to finish correctly.
+         * However, we close the socket itself here so that we don't keep a
+         * reference to it around, and then set the socket pointer to NULL so
+         * that when prefork tries to close it, it goes into early exit.
+         */
+        apr_socket_close(ap_get_conn_socket(c));
+        ap_set_core_module_config(c->conn_config, NULL);
 
         /* make sure the MPM does not process this connection */
-  return OK;
+        return OK;
     }
 }
 
