@@ -134,11 +134,27 @@ AP_DECLARE_DATA gid_t saved_unixd_gid = -1;
 static APR_OPTIONAL_FN_TYPE(ap_dbd_acquire) *itk_dbd_acquire = NULL;
 static APR_OPTIONAL_FN_TYPE(ap_dbd_prepare) *itk_dbd_prepare = NULL;
 
-/* forward declaration (full definition lives with the directives below) */
+/* Per-request result of the ITKConfigSQL lookup, cached in r->request_config
+ * by itk_translate_name() and consumed by itk_post_perdir_config() so the
+ * query runs once per request. The -1/NULL/UNSET sentinels mean "column not
+ * returned by the row", in which case the static directive applies. */
+typedef struct {
+    uid_t uid;
+    gid_t gid;
+    const char *user;
+    const char *group;
+    int max_clients_vhost;
+    int nice_value;
+    const char *docroot;
+} itk_dbd_result_t;
+
+/* forward declarations (full definitions live with the directives below) */
 static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
-                              uid_t *out_uid, gid_t *out_gid,
-                              const char **out_user, const char **out_group,
-                              int *out_max_clients_vhost, int *out_nice_value);
+                              itk_dbd_result_t *out);
+static itk_dbd_result_t *itk_dbd_result_get(request_rec *r,
+                                            itk_server_conf *sconf,
+                                            int *got);
+static int itk_translate_name(request_rec *r);
 
 static int itk_pre_drop_privileges(apr_pool_t *pool, server_rec *s)
 {
@@ -226,8 +242,8 @@ int itk_fork_process(conn_rec *c)
     int status;
     switch (pid) {
     case -1:
-	ap_log_error(APLOG_MARK, APLOG_ERR, errno, NULL, "fork: Unable to fork new process");
-	return HTTP_INTERNAL_SERVER_ERROR;
+  ap_log_error(APLOG_MARK, APLOG_ERR, errno, NULL, "fork: Unable to fork new process");
+  return HTTP_INTERNAL_SERVER_ERROR;
     case 0:
         /* Child; runs processing as usual, then dies.
          * This is a bit tricky in that we need to run ap_run_process_connection()
@@ -239,36 +255,36 @@ int itk_fork_process(conn_rec *c)
         ap_close_listeners();
         ap_run_process_connection(c);
         ap_lingering_close(c);
-	exit(0);
+  exit(0);
     default: /* parent; just wait for child to be done */
-	do {
-	    child_pid = waitpid(pid, &status, 0);
-	} while (child_pid == -1 && errno == EINTR);
+  do {
+      child_pid = waitpid(pid, &status, 0);
+  } while (child_pid == -1 && errno == EINTR);
 
-	if (child_pid != pid || !WIFEXITED(status)) {
-	    if (WIFSIGNALED(status)) {
-		ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "child died with signal %u", WTERMSIG(status));
-	    } else if (WEXITSTATUS(status) != 0) {
-		ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "child exited with non-zero exit status %u", WEXITSTATUS(status));
-	    } else {
-		ap_log_error(APLOG_MARK, APLOG_ERR, errno, NULL, "waitpid() failed");
-	    }
-	    exit(1);
-	}
+  if (child_pid != pid || !WIFEXITED(status)) {
+      if (WIFSIGNALED(status)) {
+    ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "child died with signal %u", WTERMSIG(status));
+      } else if (WEXITSTATUS(status) != 0) {
+    ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "child exited with non-zero exit status %u", WEXITSTATUS(status));
+      } else {
+    ap_log_error(APLOG_MARK, APLOG_ERR, errno, NULL, "waitpid() failed");
+      }
+      exit(1);
+  }
 
         /*
-	 * It is important that ap_lingering_close() is called in the child
-	 * and not here, since some modules (like mod_ssl) needs to know the state
-	 * from earlier in the connection to be able to finish correctly.
-	 * However, we close the socket itself here so that we don't keep a
-	 * reference to it around, and then set the socket pointer to NULL so
-	 * that when prefork tries to close it, it goes into early exit.
-	 */
-	apr_socket_close(ap_get_conn_socket(c));
-	ap_set_core_module_config(c->conn_config, NULL);
+   * It is important that ap_lingering_close() is called in the child
+   * and not here, since some modules (like mod_ssl) needs to know the state
+   * from earlier in the connection to be able to finish correctly.
+   * However, we close the socket itself here so that we don't keep a
+   * reference to it around, and then set the socket pointer to NULL so
+   * that when prefork tries to close it, it goes into early exit.
+   */
+  apr_socket_close(ap_get_conn_socket(c));
+  ap_set_core_module_config(c->conn_config, NULL);
 
         /* make sure the MPM does not process this connection */
-	return OK;
+  return OK;
     }
 }
 
@@ -297,33 +313,29 @@ static int itk_post_perdir_config(request_rec *r)
     itk_server_conf *sconf =
         (itk_server_conf *) ap_get_module_config(r->server->module_config, &mpm_itk_module);
     itk_per_dir_conf *dconf;
+    itk_dbd_result_t *dbd = NULL;
 
-    /* Values returned by ITKConfigSQL, if a row was found. -1/NULL/UNSET
-     * mean "no such value" and fall back to the static directives. */
-    uid_t dbd_uid = (uid_t)-1;
-    gid_t dbd_gid = (gid_t)-1;
-    const char *dbd_user = NULL;
-    const char *dbd_group = NULL;
-    int dbd_max_clients_vhost = -1;
-    int dbd_nice_value = UNSET_NICE_VALUE;
-
+    /* The ITKConfigSQL lookup already ran in itk_translate_name() (and is
+     * cached per request), where it also applied the DocumentRoot. Reuse it
+     * here so the query runs once; fields left at their sentinel values
+     * (-1/NULL/UNSET) fall back to the static directives. If the lookup only
+     * needs to run now (e.g. for a subrequest), do it without a docroot. */
     if (sconf->dbd_query != NULL) {
-        int got = itk_run_dbd_lookup(r, sconf, &dbd_uid, &dbd_gid, &dbd_user,
-                                     &dbd_group, &dbd_max_clients_vhost,
-                                     &dbd_nice_value);
-        if (got < 0) {
+        int got = 0;
+        dbd = itk_dbd_result_get(r, sconf, &got);
+        if (dbd == NULL || got < 0) {
             return HTTP_INTERNAL_SERVER_ERROR;
         }
     }
 
     dconf = (itk_per_dir_conf *) ap_get_module_config(r->per_dir_config, &mpm_itk_module);
 
-    /* Resolve MaxClientsVhost: DB row value overrides the static directive. */
+    /* Resolve MaxClientsVHost: DB row value overrides the static directive. */
     {
         int max_clients_vhost = sconf->max_clients_vhost;
 
-        if (dbd_max_clients_vhost >= 0) {
-            max_clients_vhost = dbd_max_clients_vhost;
+        if (dbd != NULL && dbd->max_clients_vhost >= 0) {
+            max_clients_vhost = dbd->max_clients_vhost;
         }
 
         if (max_clients_vhost > 0) {
@@ -345,7 +357,7 @@ static int itk_post_perdir_config(request_rec *r)
 
             if (num_other_servers > max_clients_vhost) {
                 ap_log_error(APLOG_MARK, APLOG_WARNING, 0, NULL,
-                             "MaxClientsVhost reached for %s, refusing client.",
+                             "MaxClientsVHost reached for %s, refusing client.",
                              my_vhost);
                 return HTTP_SERVICE_UNAVAILABLE;
             }
@@ -356,8 +368,8 @@ static int itk_post_perdir_config(request_rec *r)
     {
         int nice_value = dconf->nice_value;
 
-        if (dbd_nice_value != UNSET_NICE_VALUE) {
-            nice_value = dbd_nice_value;
+        if (dbd != NULL && dbd->nice_value != UNSET_NICE_VALUE) {
+            nice_value = dbd->nice_value;
         }
 
         if (nice_value != UNSET_NICE_VALUE &&
@@ -421,32 +433,34 @@ static int itk_post_perdir_config(request_rec *r)
 
     /* A matching DB row overrides the static directives above.
      * Numeric ids skip getpwnam/getgrnam; names are resolved to a number. */
-    if (dbd_user != NULL) {
-        struct passwd *ent = getpwnam(dbd_user);
-        if (!ent) {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
-                "ITKConfigSQL returned user '%s', which is not a valid user name",
-                dbd_user);
-            return HTTP_INTERNAL_SERVER_ERROR;
+    if (dbd != NULL) {
+        if (dbd->user != NULL) {
+            struct passwd *ent = getpwnam(dbd->user);
+            if (!ent) {
+                ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
+                    "ITKConfigSQL returned user '%s', which is not a valid user name",
+                    dbd->user);
+                return HTTP_INTERNAL_SERVER_ERROR;
+            }
+            wanted_uid = ent->pw_uid;
+            wanted_username = dbd->user;
         }
-        wanted_uid = ent->pw_uid;
-        wanted_username = dbd_user;
-    }
-    if (dbd_group != NULL) {
-        struct group *ent = getgrnam(dbd_group);
-        if (!ent) {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
-                "ITKConfigSQL returned group '%s', which is not a valid group name",
-                dbd_group);
-            return HTTP_INTERNAL_SERVER_ERROR;
+        if (dbd->group != NULL) {
+            struct group *ent = getgrnam(dbd->group);
+            if (!ent) {
+                ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
+                    "ITKConfigSQL returned group '%s', which is not a valid group name",
+                    dbd->group);
+                return HTTP_INTERNAL_SERVER_ERROR;
+            }
+            wanted_gid = ent->gr_gid;
         }
-        wanted_gid = ent->gr_gid;
-    }
-    if (dbd_uid != (uid_t)-1) {
-        wanted_uid = dbd_uid;
-    }
-    if (dbd_gid != (gid_t)-1) {
-        wanted_gid = dbd_gid;
+        if (dbd->uid != (uid_t)-1) {
+            wanted_uid = dbd->uid;
+        }
+        if (dbd->gid != (gid_t)-1) {
+            wanted_gid = dbd->gid;
+        }
     }
 
     /* Debug: log what we are about to run as, and where it came from. */
@@ -455,9 +469,10 @@ static int itk_post_perdir_config(request_rec *r)
                   "(itk: ITKConfigSQL uid=%d gid=%d user='%s' group='%s')",
                   (int) wanted_uid, (int) wanted_gid,
                   wanted_username ? wanted_username : "(null)",
-                  (int) dbd_uid, (int) dbd_gid,
-                  dbd_user ? dbd_user : "(null)",
-                  dbd_group ? dbd_group : "(null)");
+                  (int) (dbd ? dbd->uid : (uid_t)-1),
+                  (int) (dbd ? dbd->gid : (gid_t)-1),
+                  dbd && dbd->user ? dbd->user : "(null)",
+                  dbd && dbd->group ? dbd->group : "(null)");
 
     /* setuid() at least on the first request, but from there only if we need to change anything.
      * (Those requests will almost certainly fail.)
@@ -549,7 +564,7 @@ static apr_status_t itk_dirwalk_stat(apr_finfo_t *finfo, request_rec *r,
                        "Couldn't read %s, closing connection.",
                        r->filename);
          ap_lingering_close(r->connection);
-	 exit(0);
+   exit(0);
     }
     return status;
 }
@@ -573,7 +588,7 @@ static apr_status_t itk_open_htaccess(request_rec *r,
                        "Couldn't read %s, closing connection.",
                        *full_name);
          ap_lingering_close(r->connection);
-	 exit(0);
+   exit(0);
     }
  
     return status;
@@ -593,6 +608,7 @@ static void itk_hooks(apr_pool_t *p)
 {
     /* add our version component on init, and check that we are under prefork */
     ap_hook_pre_config(itk_pre_config, NULL, NULL, APR_HOOK_MIDDLE);
+    ap_hook_translate_name(itk_translate_name, NULL, NULL, APR_HOOK_REALLY_FIRST);
     ap_hook_post_config(itk_init_handler, NULL, NULL, APR_HOOK_MIDDLE);
 
     /* we need to hook into the privilege dropping both before and after mod_unixd */
@@ -758,14 +774,21 @@ static const char *set_nice_value (cmd_parms *cmd, void *ptr, const char *arg)
  *   group           -> group name, resolved via getgrnam()
  *   MaxClientsVHost -> per-vhost max clients
  *   NiceValue       -> per-vhost nice priority (-20..19)
+ *   DocumentRoot    -> absolute path used as the per-vhost document root
+ *
+ * The DocumentRoot (and only it) is applied very early, in a translate_name
+ * hook, so that file serving and <Directory> access control use it, exactly
+ * like mod_vhost_alias does. The other columns are resolved in
+ * itk_post_perdir_config.
  *
  * A single row must not set both user and uid (nor group and gid): that
  * would be ambiguous, so it is refused.
  *
  * Resolution order: a column returned by the DB row overrides the regular
  * directives (AssignUserID/Expr, AssignGroupIDExpr, MaxClientsVHost,
- * NiceValue) which act as defaults. If no ITKConfigSQL is configured, or
- * a value is not returned by the query, those directives apply as before.
+ * NiceValue, DocumentRoot) which act as defaults. If no ITKConfigSQL is
+ * configured, or a value is not returned by the query, those directives
+ * apply as before.
  *
  * ITKConfigSQL requires mod_dbd to be loaded, otherwise it is a config
  * error (like mod_rewrite's dbd: maps).
@@ -834,15 +857,15 @@ static const char *itk_config_param(cmd_parms *cmd, void *dummy, const char *ind
     return NULL;
 }
 
-/* Run the ITKConfigSQL query once per request and export the columns.
+/* Run the ITKConfigSQL query once per request and fill *out with the columns
+ * returned by the first row (sentinels left for columns the row does not
+ * return). *out must already be initialized (see itk_dbd_result_init).
  * Returns  1 if a row was produced,
  *          0 if no row (or the value is absent), so static directives apply,
  *         -1 on a hard error (ambiguous user+uid / group+gid row).
  */
 static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
-                              uid_t *out_uid, gid_t *out_gid,
-                              const char **out_user, const char **out_group,
-                              int *out_max_clients_vhost, int *out_nice_value)
+                              itk_dbd_result_t *out)
 {
     apr_status_t rv;
     ap_dbd_t *db;
@@ -946,19 +969,19 @@ static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
                       name, value);
 
         if (ap_cstr_casecmp(name, "uid") == 0) {
-            *out_uid = (uid_t) strtol(value, NULL, 10);
+            out->uid = (uid_t) strtol(value, NULL, 10);
         }
         else if (ap_cstr_casecmp(name, "gid") == 0) {
-            *out_gid = (gid_t) strtol(value, NULL, 10);
+            out->gid = (gid_t) strtol(value, NULL, 10);
         }
         else if (ap_cstr_casecmp(name, "user") == 0) {
-            *out_user = apr_pstrdup(r->pool, value);
+            out->user = apr_pstrdup(r->pool, value);
         }
         else if (ap_cstr_casecmp(name, "group") == 0) {
-            *out_group = apr_pstrdup(r->pool, value);
+            out->group = apr_pstrdup(r->pool, value);
         }
         else if (ap_cstr_casecmp(name, "MaxClientsVHost") == 0) {
-            *out_max_clients_vhost = (int) strtol(value, NULL, 10);
+            out->max_clients_vhost = (int) strtol(value, NULL, 10);
         }
         else if (ap_cstr_casecmp(name, "NiceValue") == 0) {
             int v = atoi(value);
@@ -968,23 +991,127 @@ static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
             else if (v > 19) {
                 v = 19;
             }
-            *out_nice_value = v;
+            out->nice_value = v;
+        }
+        else if (ap_cstr_casecmp(name, "DocumentRoot") == 0) {
+            if (value[0] != '\0') {
+                out->docroot = apr_pstrdup(r->pool, value);
+            }
         }
     }
 
     /* user+uid or group+gid in the same row is ambiguous: refuse it. */
-    if (*out_user != NULL && *out_uid != (uid_t)-1) {
+    if (out->user != NULL && out->uid != (uid_t)-1) {
         ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
                       "itk: ITKConfigSQL: row sets both user and uid, refusing");
         return -1;
     }
-    if (*out_group != NULL && *out_gid != (gid_t)-1) {
+    if (out->group != NULL && out->gid != (gid_t)-1) {
         ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
                       "itk: ITKConfigSQL: row sets both group and gid, refusing");
         return -1;
     }
 
     return 1;
+}
+
+/* Fill a struct with the "column absent" sentinels. */
+static void itk_dbd_result_init(itk_dbd_result_t *res)
+{
+    res->uid = (uid_t)-1;
+    res->gid = (gid_t)-1;
+    res->user = NULL;
+    res->group = NULL;
+    res->max_clients_vhost = -1;
+    res->nice_value = UNSET_NICE_VALUE;
+    res->docroot = NULL;
+}
+
+/* Fetch this request's lookup result, running the query (and caching it in
+ * r->request_config) if it has not run yet. On hard lookup error returns NULL
+ * with *got = -1; on "no row" *got = 0 while still returning a valid struct
+ * (filled with sentinels) so callers can keep a single code path. */
+static itk_dbd_result_t *itk_dbd_result_get(request_rec *r,
+                                            itk_server_conf *sconf,
+                                            int *got)
+{
+    itk_dbd_result_t *res =
+        ap_get_module_config(r->request_config, &mpm_itk_module);
+
+    if (res != NULL) {
+        *got = 1; /* already cached (by itk_translate_name or a previous call) */
+        return res;
+    }
+
+    res = apr_pcalloc(r->pool, sizeof(itk_dbd_result_t));
+    itk_dbd_result_init(res);
+
+    if (sconf->dbd_query != NULL) {
+        int rc = itk_run_dbd_lookup(r, sconf, res);
+        if (rc < 0) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                          "itk: ITKConfigSQL lookup failed");
+            *got = -1;
+            return NULL;
+        }
+        *got = rc;
+    }
+    else {
+        *got = 0;
+    }
+
+    ap_set_module_config(r->request_config, &mpm_itk_module, res);
+    return res;
+}
+
+/* Apply the DocumentRoot returned by ITKConfigSQL. Runs early, in
+ * translate_name, so file serving and <Directory> access control see the
+ * per-vhost root (same approach as mod_vhost_alias). Returns OK when it
+ * applied a docroot (which stops the rest of the translate chain), DECLINED
+ * when there is nothing to do and HTTP_INTERNAL_SERVER_ERROR on failure. */
+static int itk_translate_name(request_rec *r)
+{
+    itk_server_conf *sconf =
+        (itk_server_conf *) ap_get_module_config(r->server->module_config,
+                                                 &mpm_itk_module);
+    itk_dbd_result_t *res;
+    int got = 0;
+    const char *docroot;
+
+    if (sconf->dbd_query == NULL) {
+        return DECLINED;
+    }
+
+    res = itk_dbd_result_get(r, sconf, &got);
+    if (res == NULL) {
+        return got < 0 ? HTTP_INTERNAL_SERVER_ERROR : DECLINED;
+    }
+
+    if (res->docroot == NULL) {
+        return DECLINED; /* no DB docroot: core translates from DocumentRoot */
+    }
+
+    r->canonical_filename = apr_pcalloc(r->pool, 1);
+    docroot = res->docroot;
+
+    /* Build "<docroot><uri>", avoiding a double slash if the root ends in "/"
+     * (and the URI does not start with one). mod_vhost_alias does the same. */
+    if (docroot[0] != '\0' && docroot[strlen(docroot) - 1] == '/'
+        && r->uri[0] == '/') {
+        r->filename = apr_pstrcat(r->pool, docroot, r->uri + 1, NULL);
+    }
+    else {
+        r->filename = apr_pstrcat(r->pool, docroot, r->uri, NULL);
+    }
+
+    ap_set_context_info(r, NULL, docroot);
+    ap_set_document_root(r, docroot);
+
+    ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                  "itk: ITKConfigSQL: document root '%s' -> filename '%s'",
+                  docroot, r->filename);
+
+    return OK;
 }
 
 

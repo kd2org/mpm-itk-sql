@@ -34,10 +34,6 @@ Same if the SQL query returns no result.
 
 The SQL query may contain specific parameters as `%s` (see `ITKConfigParam`). Each parameter is an emulated statement parameter.
 
-The SQL query can also contain specifiers, like in [mod_vhost_alias](https://httpd.apache.org/docs/2.4/en/mod/mod_vhost_alias.html).
-
-The difference with mod_vhost_alias is that each specifier is a an emulated statement parameter, not an interpolated string, so you have to use SQL concatenation functions.
-
 Example:
 
 ```
@@ -45,17 +41,16 @@ ITKConfigSQL "SELECT \
 	id + 5000 AS uid, \
 	id + 5000 AS gid, \
 	10 AS MaxClientsVHost, \
-	CONCAT('/var/www/users/', MD5(%0)) AS DocumentRoot
-	FROM users
-	WHERE domain = CONCAT(%-2, '.', %-1)
-		AND subdomain = %-3;"
+	CONCAT('/var/www/users/', MD5(id)) AS DocumentRoot
+	FROM (SELECT %s AS server_name) AS req \
+	INNER JOIN users \
+		ON LOCATE('.', req.server_name) > 0 \
+		AND domain = SUBSTRING(req.server_name, LOCATE('.', req.server_name) + 1) \
+		AND subdomain = SUBSTRING_INDEX(req.server_name, '.', 1)
+	LIMIT 1;"
 ```
 
-For a request coming on `subdomain.example.org`, the `WHERE` will actually look like this:
-
-```
-domain = CONCAT('example', '.', 'org') AND subdomain = 'subdomain'
-```
+This example will set the uid, gid, DocumentRoot and MaxClientsVHost directives if a user is found, matching the domain (eg. `example.org`) and subdomain.
 
 If you are using this directive, you need to have `mod_dbd` installed and enabled, and you also need to configure it. Here is an example:
 
@@ -68,9 +63,13 @@ DBDParams host=localhost,dbname=test,user=me,pass=secret
 
 This is used to specify additional parameters in the SQL query.
 
+Example for the `ITKConfigSQL` example above:
+
 ```
-ITKConfigParam 1 "%{HTTP_HOST}"
+ITKConfigParam 1 "%{SERVER_NAME}"
 ```
+
+`%{SERVER_NAME}` is the cleaned-up version of `%{HTTP_HOST}` when [UseCanonicalName](https://httpd.apache.org/docs/trunk/en/mod/core.html#usecanonicalname) is set to "Off" (default). It doesn't have the port and is in lower case. It is recommended to use it.
 
 ### AssignUserID
 
