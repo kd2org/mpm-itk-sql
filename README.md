@@ -10,6 +10,17 @@ apache2-mpm-itk (just mpm-itk for short) is an MPM (Multi-Processing Module) for
 
 mpm-itk is based on the traditional prefork MPM, which means it's non-threaded; in short, this means you can run non-thread-aware code (like many PHP extensions) without problems. On the other hand, you lose out to any performance benefit you'd get with threads, of course; you'd have to decide for yourself if that's worth it or not. You will also take an additional performance hit over prefork, since there's an extra fork per request.
 
+## Installation
+
+```
+sudo apt install libaprutil1-dbd-mysql
+sudo a2enmod dbd
+./configure
+make
+sudo make install
+sudo apache2ctl restart
+```
+
 ## Configuration
 
 `MaxClientsVHost` can only be set inside a VirtualHost directive. All others can be set wherever you'd like in the Apache configuration, except in `.htaccess`.
@@ -107,10 +118,11 @@ This can be useful if, say, half of your vhosts depend on some NFS server; if th
 
 Lets you nice some requests down, to give them less CPU time.
 
-
 ### EnableCapabilities
 
 (Apache 2.4 or newer only)
+
+**Enabled by default**
 
 Drop most root capabilities in the parent process, and instead run as the user given by the User/Group directives with some extra capabilities (in particular setuid). Somewhat more secure (especially when coupled with LimitUIDRange above), but can cause problems when serving from filesystems that do not honor capabilities, such as NFS.
 
@@ -131,6 +143,25 @@ Since mpm-itk has to be able to `setuid()`, it runs as root (although restricted
 The lack of socket passing also leads to another minor quirk: If you connect to httpd, make a request and then make a request on the same connection that gets handled by a different uid, mpm-itk simply shuts down the connection. This is perfectly legal according to RFC 2616 section 8.1.4, and all major clients seem to handle it well; the web server simply simulates a timeout, and the client just opens a new connection and retries the request. However, there is a small performance hit, and thus you should avoid including content from multiple uids in the same page.
 
 Note that mpm-itk is nowhere as tested as, say, prefork. That being said, it's being run in production at several sites in the world, both hobbyist and commercial, some as large as ~10 million hits a day.
+
+### Issue with sending mails with PHP and Exim
+
+When using ITK and trying to use the `mail()` command in PHP you might get the following error:
+
+```
+Warning: mail(): Sendmail exited with non-zero exit code 1 in XXXX line ZZ
+```
+
+The Exim log will say something like:
+
+```
+unable to set gid=35361 or uid=0 (euid=0): forcing real = effective
+Failed to get user name for uid 35361
+```
+
+This is because ITK prevents setting the UID to root, which is what the exim sendmail command is trying to do. This is documented in [Debian issue #797653](https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=797653).
+
+A fix is to use something else to send emails, like `nullmailer` or `ssmtp`. These can be configured in the `php.ini` directive `sendmail_path`.
 
 ## Licensing
 
