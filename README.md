@@ -39,7 +39,6 @@ This is a SQL query that can return the following columns:
 * `user`: a user name (same as `AssignUserID username groupname`)
 * `group`: a group name
 * `DocumentRoot`: a path to the document root for this virtual host
-* `MaxClientsVHost`
 * `NiceValue`
 
 If some columns are missing from the result, the module falls back to the configured directives. For example if the SQL result doesn't return `group` nor `gid`, the value of `AssignGroupIDExpr` or `AssignUserID` is used.
@@ -58,7 +57,7 @@ Example:
 ITKConfigSQL "SELECT \
 	id + 5000 AS uid, \
 	id + 5000 AS gid, \
-	10 AS MaxClientsVHost, \
+	10 AS NiceValue, \
 	CONCAT('/var/www/users/', MD5(id)) AS DocumentRoot
 	FROM (SELECT %s AS server_name) AS req \
 	INNER JOIN users \
@@ -68,7 +67,7 @@ ITKConfigSQL "SELECT \
 	LIMIT 1;"
 ```
 
-This example will set the uid, gid, DocumentRoot and MaxClientsVHost directives if a user is found, matching the domain (eg. `example.org`) and subdomain.
+This example will set the uid, gid, DocumentRoot and NiceValue directives if a user is found, matching the domain (eg. `example.org`) and subdomain.
 
 If you are using this directive, you need to have `mod_dbd` installed and enabled, and you also need to configure it. Here is an example:
 
@@ -115,11 +114,13 @@ This will cause e.g. /~sesse/foo to be run as the user “sesse” (and /~root/f
 
 ### MaxClientsVHost
 
-A separate `MaxClients` for the vhost.
+A separate `MaxClients` for the vhost block.
 
 This can be useful if, say, half of your vhosts depend on some NFS server; if the NFS server goes down, you do not want the children waiting forever on NFS to take the non-NFS-dependent hosts down. This can thus act as a safety measure, giving “server too busy” on the NFS-dependent vhosts while keeping the other ones happily running.
 
 (Of course, you could use it to simply keep one site from eating way too much resources, but there are probably better ways of doing that.)
+
+Note that this applies to the VirtualHost block, not per each hostname. So if your block has a ServerAlias directive, all the hosts resolved by that alias will share the same limit.
 
 ### NiceValue
 

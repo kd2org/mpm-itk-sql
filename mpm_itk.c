@@ -146,7 +146,6 @@ typedef struct {
     gid_t gid;
     const char *user;
     const char *group;
-    int max_clients_vhost;
     int nice_value;
     const char *docroot;
     int got;
@@ -339,13 +338,9 @@ static int itk_post_perdir_config(request_rec *r)
 
     dconf = (itk_per_dir_conf *) ap_get_module_config(r->per_dir_config, &mpm_itk_module);
 
-    /* Resolve MaxClientsVHost: DB row value overrides the static directive. */
+    /* Resolve MaxClientsVHost: DB cannot set this */
     {
         int max_clients_vhost = sconf->max_clients_vhost;
-
-        if (dbd != NULL && dbd->max_clients_vhost >= 0) {
-            max_clients_vhost = dbd->max_clients_vhost;
-        }
 
         if (max_clients_vhost > 0) {
             worker_score *ws;
@@ -996,9 +991,6 @@ static int itk_run_dbd_lookup(request_rec *r, itk_server_conf *sconf,
         else if (ap_cstr_casecmp(name, "group") == 0) {
             out->group = apr_pstrdup(r->pool, value);
         }
-        else if (ap_cstr_casecmp(name, "MaxClientsVHost") == 0) {
-            out->max_clients_vhost = (int) strtol(value, NULL, 10);
-        }
         else if (ap_cstr_casecmp(name, "NiceValue") == 0) {
             int v = atoi(value);
             /* Don't allow to have a nice value that is below zero */
@@ -1039,7 +1031,6 @@ static void itk_dbd_result_init(itk_dbd_result_t *res)
     res->gid = (gid_t)-1;
     res->user = NULL;
     res->group = NULL;
-    res->max_clients_vhost = -1;
     res->nice_value = UNSET_NICE_VALUE;
     res->docroot = NULL;
     res->got = 0;
