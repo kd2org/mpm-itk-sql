@@ -463,6 +463,13 @@ static int itk_post_perdir_config(request_rec *r)
         }
     }
 
+    if (wanted_uid < 1 || wanted_gid < 1) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, NULL,
+            "ITK: cannot set uid=%d, gid=%d (<1)",
+            wanted_uid, wanted_gid);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     /* Debug: log what we are about to run as, and where it came from. */
     ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
                   "itk: running as uid=%d gid=%d username='%s' "
