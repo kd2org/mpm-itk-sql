@@ -13,7 +13,9 @@ Vcs-Git: https://salsa.debian.org/salvage-team/mpm-itk.git
 Homepage: http://mpm-itk.sesse.net/
 Rules-Requires-Root: no
 
-Package: libapache2-mpm-itk
+Package: libapache2-mpm-itk-sql
+Conflicts: libapache2-mpm-itk
+Replaces: libapache2-mpm-itk
 Architecture: any
 Section: libs
 Depends: ${shlibs:Depends},

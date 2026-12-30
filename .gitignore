@@ -1,0 +1,6 @@
+debbuild
+*.deb
+*.la
+*.lo
+*.slo
+config.*

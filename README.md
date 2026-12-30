@@ -16,11 +16,10 @@ mpm-itk is based on the traditional prefork MPM, which means it's non-threaded; 
 
 ```
 sudo apt install libaprutil1-dbd-mysql
+./builddeb.sh
+sudo apt install ./libapache2-mpm-itk-sql_*.deb
 sudo a2enmod dbd
-./configure
-make
-sudo make install
-sudo a2enmod itk
+sudo a2enmod mpm_itk
 sudo apache2ctl restart
 ```
 
