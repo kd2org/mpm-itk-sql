@@ -119,6 +119,9 @@ typedef struct
     const char *dbd_label;     /* statement label (the SQL itself) */
     ap_expr_info_t **dbd_params;
     int dbd_nparams;
+    /* DB-provided DocumentRoot values must live under this absolute prefix
+     * (defence in depth; NULL/empty = no prefix restriction). */
+    const char *docroot_prefix;
 } itk_server_conf;
 
 AP_DECLARE_DATA int ap_has_irreversibly_setuid = 0;
@@ -619,6 +622,9 @@ static void itk_hooks(apr_pool_t *p)
 {
     /* add our version component on init, and check that we are under prefork */
     ap_hook_pre_config(itk_pre_config, NULL, NULL, APR_HOOK_MIDDLE);
+    /* translate as early as possible so the DB-provided docroot (and its
+     * 404/503 status) takes effect for tenant hosts; proxied requests and
+     * non '/' URIs are let through via the guard inside the hook. */
     ap_hook_translate_name(itk_translate_name, NULL, NULL, APR_HOOK_REALLY_FIRST);
     ap_hook_post_config(itk_init_handler, NULL, NULL, APR_HOOK_MIDDLE);
 
@@ -887,6 +893,26 @@ static const char *itk_config_param(cmd_parms *cmd, void *dummy, const char *ind
     return NULL;
 }
 
+/* ITKConfigDocrootPrefix "path": restrict the DB-provided DocumentRoot to an
+ * absolute directory prefix (defence in depth). A root that is not absolute,
+ * not normalized, or outside the prefix is refused at request time. */
+static const char *itk_config_docroot_prefix(cmd_parms *cmd, void *dummy,
+                                             const char *arg)
+{
+    itk_server_conf *c = ap_get_module_config(cmd->server->module_config,
+                                              &mpm_itk_module);
+
+    if (arg == NULL || *arg == '\0') {
+        return "ITKConfigDocrootPrefix: no prefix given";
+    }
+    if (arg[0] != '/') {
+        return "ITKConfigDocrootPrefix: prefix must be an absolute path";
+    }
+
+    c->docroot_prefix = apr_pstrdup(cmd->pool, arg);
+    return NULL;
+}
+
 /* Run the ITKConfigSQL query once per request and fill *out with the columns
  * returned by the first row (sentinels left for columns the row does not
  * return). *out must already be initialized (see itk_dbd_result_init).
@@ -1051,7 +1077,6 @@ static void itk_dbd_result_init(itk_dbd_result_t *res)
     res->gid = (gid_t)-1;
     res->user = NULL;
     res->group = NULL;
-    res->max_clients_vhost = -1;
     res->nice_value = UNSET_NICE_VALUE;
     res->docroot = NULL;
     res->got = 0;
@@ -1118,11 +1143,98 @@ static int itk_dbd_lookup_status(request_rec *r, itk_dbd_result_t *res)
     return OK;
 }
 
-/* Apply the DocumentRoot returned by ITKConfigSQL. Runs early, in
- * translate_name, so file serving and <Directory> access control see the
- * per-vhost root (same approach as mod_vhost_alias). Returns OK when it
- * applied a docroot (which stops the rest of the translate chain), DECLINED
- * when there is nothing to do and 404/503 on a no-match/failed lookup. */
+/* Validate a DB-provided DocumentRoot before any filename is built from it.
+ * Returns OK when the root is usable, otherwise an HTTP error to return from
+ * the hook. Defence in depth requirements (see README):
+ *  - absolute, with no empty/'."'/".." components, no backslashes, and not
+ *    the whole filesystem root ("/");
+ *  - when ITKConfigDocrootPrefix is configured, inside that prefix.
+ * A NUL inside the value is impossible here (it would end the C string), but
+ * the empty case is rejected explicitly. */
+static int itk_dbd_docroot_check(request_rec *r, const char *docroot,
+                                 const char *prefix)
+{
+    const char *p;
+
+    if (docroot == NULL || *docroot == '\0') {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "itk: ITKConfigSQL: DocumentRoot is empty");
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    if (docroot[0] != '/') {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "itk: ITKConfigSQL: DocumentRoot '%s' is not an "
+                      "absolute path", docroot);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    /* "/" would map every request to the whole filesystem. */
+    if (docroot[1] == '\0') {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "itk: ITKConfigSQL: DocumentRoot '/' would expose the "
+                      "whole filesystem, refusing");
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    /* Check every '/' separated component: no empty components ("//"), no
+     * "." or "..", no backslashes. A trailing '/' is harmless (the caller
+     * trims it when joining with the URI). */
+    p = docroot + 1;
+    while (*p != '\0') {
+        const char *seg_end = p;
+        while (*seg_end != '\0' && *seg_end != '/') {
+            if (*seg_end == '\\') {
+                ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                              "itk: ITKConfigSQL: DocumentRoot '%s' contains "
+                              "a backslash", docroot);
+                return HTTP_INTERNAL_SERVER_ERROR;
+            }
+            ++seg_end;
+        }
+        if (seg_end == p) { /* empty component, e.g. "//" */
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                          "itk: ITKConfigSQL: DocumentRoot '%s' is not "
+                          "normalized", docroot);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        if (seg_end - p == 1 && p[0] == '.') { /* "." */
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                          "itk: ITKConfigSQL: DocumentRoot '%s' must not "
+                          "contain '.' components", docroot);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        if (seg_end - p == 2 && p[0] == '.' && p[1] == '.') { /* ".." */
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                          "itk: ITKConfigSQL: DocumentRoot '%s' must not "
+                          "contain '..' components", docroot);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        p = (*seg_end == '/') ? seg_end + 1 : seg_end;
+    }
+
+    /* When a prefix is configured, the root must equal it or be below it. */
+    if (prefix != NULL && *prefix != '\0') {
+        apr_size_t plen = strlen(prefix);
+        if (strncmp(docroot, prefix, plen) != 0
+            || (docroot[plen] != '\0' && docroot[plen] != '/')) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                          "itk: ITKConfigSQL: DocumentRoot '%s' is outside "
+                          "the ITKConfigDocrootPrefix '%s'", docroot, prefix);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+    }
+
+    return OK;
+}
+
+/* Apply the DocumentRoot returned by ITKConfigSQL. Runs at REALLY_FIRST in
+ * translate_name so the DB-provided root (and its 404/503 status) takes
+ * effect for tenant hosts before any other translator; proxied requests and
+ * non '/' URIs are left to mod_proxy and the other translators via the guard
+ * below. Returns OK when it applied a docroot (which stops the rest of the
+ * translate chain), DECLINED when there is nothing to do and 404/503 on a
+ * no-match/failed lookup. */
 static int itk_translate_name(request_rec *r)
 {
     itk_server_conf *sconf =
@@ -1132,8 +1244,17 @@ static int itk_translate_name(request_rec *r)
     int got = 0;
     int status;
     const char *docroot;
+    const char *p;
 
     if (sconf->dbd_query == NULL) {
+        return DECLINED;
+    }
+
+    /* Do not interfere with proxied requests or non-path URIs; let mod_proxy
+     * and the other translators handle them (mod_vhost_alias guards on the
+     * URI the same way). The lookup status and uid/gid still get applied for
+     * these requests in itk_post_perdir_config(). */
+    if (r->proxyreq != PROXYREQ_NONE || r->uri[0] != '/') {
         return DECLINED;
     }
 
@@ -1151,18 +1272,27 @@ static int itk_translate_name(request_rec *r)
         return DECLINED; /* no DB docroot: core translates from DocumentRoot */
     }
 
-    r->canonical_filename = apr_pcalloc(r->pool, 1);
     docroot = res->docroot;
 
-    /* Build "<docroot><uri>", avoiding a double slash if the root ends in "/"
-     * (and the URI does not start with one). mod_vhost_alias does the same. */
-    if (docroot[0] != '\0' && docroot[strlen(docroot) - 1] == '/'
-        && r->uri[0] == '/') {
-        r->filename = apr_pstrcat(r->pool, docroot, r->uri + 1, NULL);
+    /* Refuse malformed or out-of-prefix roots before mapping anything. */
+    status = itk_dbd_docroot_check(r, docroot, sconf->docroot_prefix);
+    if (status != OK) {
+        return status;
     }
-    else {
-        r->filename = apr_pstrcat(r->pool, docroot, r->uri, NULL);
+
+    r->canonical_filename = apr_pcalloc(r->pool, 1);
+
+    /* Join the docroot and the URI with exactly one '/': trim trailing
+     * slashes from the root (the URI is known to start with '/'), then
+     * concatenate. */
+    p = docroot + strlen(docroot);
+    while (p > docroot + 1 && p[-1] == '/') {
+        --p;
     }
+    r->filename = apr_pstrcat(r->pool,
+                              apr_pstrndup(r->pool, docroot,
+                                           (apr_size_t) (p - docroot)),
+                              r->uri, NULL);
 
     ap_set_context_info(r, NULL, docroot);
     ap_set_document_root(r, docroot);
@@ -1205,6 +1335,9 @@ AP_INIT_TAKE1("ITKConfigSQL", itk_config_sql, NULL, RSRC_CONF,
               "group, DocumentRoot, NiceValue)"),
 AP_INIT_TAKE2("ITKConfigParam", itk_config_param, NULL, RSRC_CONF,
               "Parameter expression (index, ap_expr) for ITKConfigSQL"),
+AP_INIT_TAKE1("ITKConfigDocrootPrefix", itk_config_docroot_prefix, NULL, RSRC_CONF,
+              "Absolute directory prefix that DB-provided DocumentRoot values "
+              "must live under (defence in depth)"),
 { NULL }
 };
 

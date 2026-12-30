@@ -51,6 +51,10 @@ Use `ErrorDocument` to set a custom error page.
 
 The SQL query may contain specific parameters as `%s` (see `ITKConfigParam`). Each parameter is an emulated statement parameter.
 
+The `DocumentRoot` column must be an absolute, normalized path: no `//`, `.` or `..` components, no backslashes, and never `/` itself. A value that fails these checks is refused with a 500 error, so a bad value in the database cannot direct requests outside the intended tree. For extra defence in depth you should also set `ITKConfigDocrootPrefix` to restrict the root to a fixed directory (see below).
+
+The DB-provided document root is applied in `translate_name` at `APR_HOOK_REALLY_FIRST`, so it takes effect for tenant hosts before `Alias`, `UserDir` and server-level rewrites run. Proxied requests (and URIs that do not start with `/`) are left to `mod_proxy` and the other translators untouched.
+
 Example:
 
 ```
@@ -88,6 +92,16 @@ ITKConfigParam 1 "%{SERVER_NAME}"
 
 `%{SERVER_NAME}` is the cleaned-up version of `%{HTTP_HOST}` when [UseCanonicalName](https://httpd.apache.org/docs/trunk/en/mod/core.html#usecanonicalname) is set to "Off" (default). It doesn't have the port and is in lower case. It is recommended to use it.
 
+### ITKConfigDocrootPrefix
+
+Defence in depth: a `DocumentRoot` returned by `ITKConfigSQL` must equal this absolute path or live below it. If the database were ever written to by something less trusted, this stops a crafted value from mapping requests outside your tenant tree.
+
+```
+ITKConfigDocrootPrefix /var/www/tenants
+```
+
+The prefix itself is not validated against the filesystem at startup; it is only used as a string prefix at request time. If it is not set, any absolute, normalized path is accepted.
+
 ### AssignUserID
 
 Takes two parameters, uid and gid (or really, user name and group name; use `#<uid>` if you want to specify a raw uid).
@@ -110,7 +124,7 @@ RewriteRule /~([a-z]+)/ - [E=ITKUID:$1]
 AssignUserIDExpr %{reqenv:ITKUID}
 ```
 
-This will cause e.g. /~sesse/foo to be run as the user “sesse” (and /~root/foo to be run as user “root”, so beware!).
+This will cause e.g. /~sesse/foo to be run as the user “sesse”. Note that uid 0 (root) can never be assigned — mpm-itk refuses any uid/gid below 1 (a stale upstream caveat claimed otherwise).
 
 ### MaxClientsVHost
 
@@ -151,6 +165,8 @@ Example: `LimitUIDRange 1000 2000` to allow only uids from 1000 to 2000, inclusi
 Since mpm-itk has to be able to `setuid()`, it runs as root (although restricted with POSIX capabilities and seccomp v2 where possible) until the request is parsed and the vhost determined. This means that any code execution hole before the request is parsed will be a potential root security hole. (The most likely place is probably in mod_ssl.) This is not likely to change in the near future, as socket passing, the most likely alternative solution, is very hard to get to work properly in a number of common use cases (e.g. SSL).
 
 The lack of socket passing also leads to another minor quirk: If you connect to httpd, make a request and then make a request on the same connection that gets handled by a different uid, mpm-itk simply shuts down the connection. This is perfectly legal according to RFC 2616 section 8.1.4, and all major clients seem to handle it well; the web server simply simulates a timeout, and the client just opens a new connection and retries the request. However, there is a small performance hit, and thus you should avoid including content from multiple uids in the same page.
+
+Inherited from upstream mpm-itk: for a request that will be served by a tenant uid, `stat()` and `.htaccess` reads still happen before the uid switch, with the elevated (root/capability) read access still in effect. An attacker who cannot read `.htaccess` after the switch does not get the file contents, but this is defence-in-depth we recommend compensating for: use `AllowOverride None` on tenant trees and avoid `FollowSymLinks` there, so a tenant cannot place symlinks to files the tenant uid could otherwise not read through a request.
 
 Note that mpm-itk is nowhere as tested as, say, prefork. That being said, it's being run in production at several sites in the world, both hobbyist and commercial, some as large as ~10 million hits a day.
 
