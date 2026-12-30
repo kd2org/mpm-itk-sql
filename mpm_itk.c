@@ -240,6 +240,17 @@ static int itk_post_drop_privileges(apr_pool_t *pool, server_rec *s)
 static int have_forked = 0;
 
 /*
+ * The hostname this forked per-connection process is pinned to: the first
+ * host it served. fork() gives the connection child its own copy (NULL in the
+ * prefork parent, so each new connection starts fresh), and any later main
+ * request on the same connection that names a different Host is refused (see
+ * itk_translate_name()). This makes sure a process - and with it its uid,
+ * docroot and any cached/opened state such as the inherited MySQL session - is
+ * never reused for a different tenant.
+ */
+static const char *itk_pinned_host = NULL;
+
+/*
  * Exit the per-connection child without running atexit() handlers.
  *
  * This module forks a child per connection (see itk_fork_process()). With
@@ -1266,6 +1277,36 @@ static int itk_translate_name(request_rec *r)
     int status;
     const char *docroot;
     const char *p;
+    const char *host;
+
+    /* Pin the forked process to the first host name it serves. A new TCP
+     * connection gets a fresh process (the static was reset to NULL by the
+     * fork in itk_fork_process()), and every request - keep-alive or not -
+     * that names another host is refused, so a tenant's process can never be
+     * reused for a different hostname. Subrequests and internal redirects
+     * (ErrorDocument, ...) are part of serving the pinned host and inherit its
+     * identity, so only main requests are checked. Same for the empty-host
+     * case (HTTP/1.0 without "Host:"): we pin to the resolved server, which
+     * is what the process already runs as. */
+    if (r->main == NULL && r->prev == NULL) {
+        host = r->hostname;
+        if (host == NULL || host[0] == '\0') {
+            host = r->server->server_hostname;
+        }
+
+        if (itk_pinned_host == NULL) {
+            itk_pinned_host = apr_pstrdup(r->pool, host);
+        }
+        else if (ap_cstr_casecmp(itk_pinned_host, host) != 0) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                          "itk: connection is pinned to host '%s' but request "
+                          "for host '%s' arrived on the same connection; "
+                          "refusing.",
+                          itk_pinned_host, host);
+            ap_lingering_close(r->connection);
+            itk_child_exit(0);
+        }
+    }
 
     if (sconf->dbd_query == NULL) {
         return DECLINED;
