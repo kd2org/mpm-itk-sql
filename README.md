@@ -80,6 +80,15 @@ DBDriver mysql
 DBDParams host=localhost,dbname=test,user=me,pass=secret
 ```
 
+If you are using mysql and want to set a timeout, you can use this:
+
+```
+
+# MySQL 5.7.8+ max_execution_time (milliseconds, applies to read-only SELECTs)
+# MariaDB max_statement_time (seconds)
+DBDInitSQL "SET SESSION max_execution_time = 1000; SET SESSION max_statement_time = 1;"
+```
+
 ### ITKConfigParam N "expr"
 
 This is used to specify additional parameters in the SQL query.
@@ -124,7 +133,7 @@ RewriteRule /~([a-z]+)/ - [E=ITKUID:$1]
 AssignUserIDExpr %{reqenv:ITKUID}
 ```
 
-This will cause e.g. /~sesse/foo to be run as the user “sesse”. Note that uid 0 (root) can never be assigned — mpm-itk refuses any uid/gid below 1 (a stale upstream caveat claimed otherwise).
+This will cause e.g. /~sesse/foo to be run as the user `sesse`. Note that uid 0 (root) can never be assigned — mpm-itk refuses any uid/gid below 1.
 
 ### MaxClientsVHost
 
