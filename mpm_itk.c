@@ -239,6 +239,27 @@ static int itk_post_drop_privileges(apr_pool_t *pool, server_rec *s)
 
 static int have_forked = 0;
 
+/*
+ * Exit the per-connection child without running atexit() handlers.
+ *
+ * This module forks a child per connection (see itk_fork_process()). With
+ * ITKConfigSQL, the mod_dbd session is opened by the prefork server child
+ * *before* it forks, so the per-connection child inherits the MySQL socket.
+ * libmysqlclient registers an atexit() handler (during my_init()) that sends
+ * COM_QUIT on every connection when the process exits. If the per-connection
+ * child ran exit(0), that COM_QUIT would go out on the socket shared with the
+ * server child that still pools the session, silently killing it.
+ *
+ * _exit() skips atexit() handlers (and stdio flushing) but does not close
+ * file descriptors, so the inherited MySQL socket simply stays open for the
+ * server child to keep using - the only thing that must not happen is the
+ * child talking on it.
+ */
+static void itk_child_exit(int status)
+{
+    _exit(status);
+}
+
 int itk_fork_process(conn_rec *c)
 {
     if (have_forked) {
@@ -262,7 +283,7 @@ int itk_fork_process(conn_rec *c)
         ap_close_listeners();
         ap_run_process_connection(c);
         ap_lingering_close(c);
-        exit(0);
+        itk_child_exit(0);
     default: /* parent; just wait for child to be done */
       do {
           child_pid = waitpid(pid, &status, 0);
@@ -533,10 +554,10 @@ static int itk_post_perdir_config(request_rec *r)
              * connection; the RFCs allow us to just close the connection
              * at anytime, so we excercise our right. :-)
              */
-            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, NULL,
-                "Couldn't set uid/gid/priority, closing connection.");
-            ap_lingering_close(r->connection);
-            exit(0);
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, NULL,
+            "Couldn't set uid/gid/priority, closing connection.");
+        ap_lingering_close(r->connection);
+        itk_child_exit(0);
         } else {
             /* Something went wrong even this is the first request.
              * We need to notify the user.
@@ -578,7 +599,7 @@ static apr_status_t itk_dirwalk_stat(apr_finfo_t *finfo, request_rec *r,
                       "Couldn't read %s, closing connection.",
                       r->filename);
         ap_lingering_close(r->connection);
-        exit(0);
+        itk_child_exit(0);
     }
     return status;
 }
@@ -602,7 +623,7 @@ static apr_status_t itk_open_htaccess(request_rec *r,
                       "Couldn't read %s, closing connection.",
                       *full_name);
         ap_lingering_close(r->connection);
-        exit(0);
+        itk_child_exit(0);
     }
 
     return status;
