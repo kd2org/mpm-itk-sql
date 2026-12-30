@@ -79,6 +79,8 @@ DBDriver mysql
 DBDParams host=localhost,dbname=test,user=me,pass=secret
 ```
 
+Make sure you create a custom read-only user, that can only access the tables and columns you need.
+
 If you are using mysql and want to set a timeout, you can use this:
 
 ```
